@@ -23,7 +23,8 @@ import {
   Undo2,
   CalendarClock,
   Sparkles,
-  Users
+  Users,
+  Award
 } from "lucide-react";
 
 import { useAuth } from "@/hooks/useAuth";
@@ -33,6 +34,8 @@ import { Card, CardContent } from "@/components/ui/card";
 
 export default function VouchersDashboard() {
   const { appUser } = useAuth();
+  const normalizedRole = String(appUser?.role || "").trim().toLowerCase().replace(/\s+/g, "_");
+  const canAccessIncentives = ["manager", "owner", "voucher_manager"].includes(normalizedRole);
   const [isLoading, setIsLoading] = useState(true);
   const [stats, setStats] = useState({
     inStock: 0,
@@ -305,6 +308,8 @@ export default function VouchersDashboard() {
         <section className="space-y-4 pt-2">
           <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {voucherModules.map((module) => (
+
+              
               <Link href={module.href} key={module.title} className="block group outline-none h-full">
                 <div className="h-full bg-white border border-zinc-200 rounded-xl p-5 transition-all duration-200 hover:border-zinc-300 hover:shadow-sm flex flex-col focus-visible:ring-2 focus-visible:ring-zinc-800 focus-visible:ring-offset-2">
                   
@@ -321,6 +326,23 @@ export default function VouchersDashboard() {
                 </div>
               </Link>
             ))}
+            {canAccessIncentives && (
+              <Link href="/vouchers/incentives" className="block group outline-none h-full">
+                <div className="h-full bg-white border border-indigo-200/80 rounded-xl p-5 transition-all duration-200 hover:border-indigo-300 hover:shadow-sm flex flex-col focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2">
+                  <div className="h-8 w-8 rounded-lg border border-indigo-200 bg-indigo-50 flex items-center justify-center mb-4 text-indigo-600 group-hover:text-indigo-700 transition-colors">
+                    <Award className="h-4 w-4" strokeWidth={2} />
+                  </div>
+                  <h3 className="text-sm font-semibold text-zinc-900 mb-1 flex items-center justify-between">
+                    Incentives & Slabs
+                    <ArrowRight className="w-3.5 h-3.5 text-zinc-300 opacity-0 -translate-x-2 group-hover:opacity-100 group-hover:translate-x-0 transition-all" />
+                  </h3>
+                  <p className="text-xs font-medium text-zinc-500 leading-relaxed">
+                    Manage sales executives, buddy trainers, slabs, and report cards.
+                  </p>
+                </div>
+              </Link>
+            )}
+            
           </div>
         </section>
 
