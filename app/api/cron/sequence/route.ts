@@ -723,7 +723,9 @@ export async function GET(req: Request) {
             templateLang: cfg.template_lang,
             templateNamespace: cfg.template_namespace,
             paramMapping: cfg.param_mapping,
+            triggerType: cfg.trigger_type,
             modeUsed: 'auto',
+
           });
 
           if (res.ok) eventSent++;

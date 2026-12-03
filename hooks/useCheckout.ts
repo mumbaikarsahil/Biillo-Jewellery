@@ -70,6 +70,12 @@ export function useCheckout({
   const [exchangeValue, setExchangeValue] = useState<string>('')
   const [exchangeNotes, setExchangeNotes] = useState<string>('')
   const [exchangePhysicalDetails, setExchangePhysicalDetails] = useState<any>(null)
+  const [exchangeDiscountMeta, setExchangeDiscountMeta] = useState<{
+    type: 'voucher' | 'manual' | 'both' | 'none';
+    voucherDiscount: number;
+    manualDiscount: number;
+    label: string;
+  } | null>(null)
 
 
   const getEffectiveDate = () => {
@@ -350,20 +356,44 @@ export function useCheckout({
     try {
       const { data: invoiceData, error: invErr } = await supabase
         .from('invoices')
-        .select('id, invoice_number, subtotal')
+        .select('id, invoice_number, subtotal, discount_amount, voucher_discount')
         .ilike('invoice_number', exchangeInvoiceNo.trim())
         .eq('company_id', appUser.company_id)
         .maybeSingle()
-        
+
       if (invErr) throw invErr
-      if (!invoiceData) return false 
-      
+      if (!invoiceData) {
+        setExchangeDiscountMeta(null)
+        return false
+      }
+
+      const vDisc = Number(invoiceData.voucher_discount) || 0
+      const mDisc = Number(invoiceData.discount_amount) || 0
+
+      let type: 'voucher' | 'manual' | 'both' | 'none' = 'none'
+      let label = ''
+
+      if (vDisc > 0 && mDisc > 0) {
+        type = 'both'
+        label = 'with Voucher & Manual Discount'
+      } else if (vDisc > 0) {
+        type = 'voucher'
+        label = 'with Voucher Discount'
+      } else if (mDisc > 0) {
+        type = 'manual'
+        label = 'with Manual Discount'
+      }
+
+      setExchangeDiscountMeta({ type, voucherDiscount: vDisc, manualDiscount: mDisc, label })
       setExchangeValue((invoiceData.subtotal || 0).toString())
-      setExchangeNotes(`EXCHANGE (100% MRP): INV [${invoiceData.invoice_number}]`)
-      toast.success(`100% Credit Applied.`)
-      return true 
+      setExchangeNotes(
+        `EXCHANGE (100% MRP): INV [${invoiceData.invoice_number}]${label ? ` (${label})` : ''}`
+      )
+      toast.success(`100% Credit Applied${label ? ` — ${label}` : ''}.`)
+      return true
     } catch (err) {
       console.error(err)
+      setExchangeDiscountMeta(null)
       return false
     }
   }
@@ -406,8 +436,13 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
     } : null;
 
     const mappedRepairDetails = mode === 'repair' ? {
-        ...repairDetails,
-        delivery_date: repairDetails?.expectedDelivery || null
+      ...repairDetails,
+      delivery_date: repairDetails?.expectedDelivery || null,
+      defect_notes: repairDetails?.defectNotes || null,
+      diamond_weight_cts: Number(repairDetails?.diamondWeight) || 0,
+      diamond_clarity: repairDetails?.diamondClarity || null,
+      diamond_color: repairDetails?.diamondColor || null,
+      diamond_shape: repairDetails?.diamondShape || null,
     } : null;
 
     let printCgst = cgstAmount;
@@ -488,7 +523,9 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
       sgstAmount: printSgst, 
       exactFinalPayable, 
       roundOffAmount: printRoundOff, 
-      exchangeValue: exchangeNum, 
+      exchangeValue: exchangeNum,
+      exchangeNotes: exchangeNotes || null,
+      exchangeDiscountMeta: exchangeDiscountMeta, 
       
       appliedKitty: effectiveKittyAmt,
       kittyPlanId: appliedKittyPlanId,
@@ -641,9 +678,11 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
               referral_discount_amount: referralDiscountAmount
             };
             
-            if (exchangeNum > 0 && exchangePhysicalDetails) {
-              invoiceData.exchange_notes = exchangeNotes;
-              invoiceData.exchange_physical_details = exchangePhysicalDetails;
+            if (exchangeNum > 0) {
+              invoiceData.exchange_notes = exchangeNotes || null;
+              if (exchangePhysicalDetails) {
+                invoiceData.exchange_physical_details = exchangePhysicalDetails;
+              }
             }
 
             const { data, error } = await callRpc('pos_confirm_sale', { 
@@ -681,7 +720,12 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
               sgst_amount: sgstAmount,
               estimated_value: finalPayableGross, 
               advance_paid: totalRealizedAdvance, 
-              advance_history: [], 
+              advance_history: totalRealizedAdvance > 0 ? [{
+                date: effectiveDateISO,
+                amount: totalRealizedAdvance,
+                mode: dbPaymentMode,
+                recorded_by: finalizingUserId
+              }] : [],
               voucher_code: finalVoucherCode || null,
               voucher_amount: appliedVoucherAmount,
               status: 'pending_manufacturing',
@@ -826,6 +870,10 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
             item_description: repairDetails?.itemDescription || 'Jewellery Repair',
             gross_weight_g: Number(repairDetails?.grossWeight) || 0,
             purity: repairDetails?.purity || '22K',
+            diamond_weight_cts: Number(repairDetails?.diamondWeight) || 0,
+            diamond_clarity: repairDetails?.diamondClarity || null,
+            diamond_color: repairDetails?.diamondColor || null,
+            diamond_shape: repairDetails?.diamondShape || null,
             defect_notes: repairDetails?.defectNotes || null,
             estimated_cost: Number(repairDetails?.estimatedCost) || 0,
             advance_paid: totalRealizedAdvance,
@@ -920,14 +968,15 @@ const activeBranch = allBranches?.find((b: any) => b.id === selectedLocation)
     setAppliedKittyAmount(0); setAppliedKittyPlanId(null); setAppliedCreditAmount(0); 
     setAppliedPointsAmount(0); setRawPointsRedeemed(0); setReferralInput(''); setActiveReferral(null);
     setSplitPayments({ cash: '', card: '', upi: '', bank: '', cheque: '' });
-    setBillingRemarks(''); setPaymentRemarks(''); 
+    setBillingRemarks(''); setPaymentRemarks(''); setExchangePhysicalDetails(null);
+    setExchangeDiscountMeta(null);
   }
 
   return {
     paymentMode, setPaymentMode, isProcessing, splitPayments, setSplitPayments, currentSplitTotal,
     discountType, setDiscountType, discountValue, setDiscountValue,
     voucherCode, setVoucherCode, activeVoucher, setActiveVoucher, handlingFee, setHandlingFee,
-    isExchangeOpen, setIsExchangeOpen, exchangeInvoiceNo, setExchangeInvoiceNo, exchangeValue, setExchangeValue, exchangeNum, exchangeNotes, setExchangeNotes,
+    isExchangeOpen, setIsExchangeOpen, exchangeInvoiceNo, setExchangeInvoiceNo, exchangeValue, setExchangeValue, exchangeNum, exchangeNotes, setExchangeNotes, exchangeDiscountMeta, setExchangeDiscountMeta,
     referralInput, setReferralInput, activeReferral, setActiveReferral, handleApplyReferral, referralDiscountAmount,
     discountAmount: standardDiscount, appliedVoucherAmount, handlingAmt, finalTaxableValue, cgstAmount, sgstAmount, exactFinalPayable, roundOffAmount, 
     setExchangePhysicalDetails, finalPayable: finalPayableNet, 

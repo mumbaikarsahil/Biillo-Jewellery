@@ -38,6 +38,8 @@ export default function DistributeVouchersPage() {
   const [challans, setChallans] = useState<any[]>([])
   const [agents, setAgents] = useState<any[]>([]) 
   const [referencePersons, setReferencePersons] = useState<any[]>([]) 
+  const [salesExecutives, setSalesExecutives] = useState<any[]>([])
+  const [salesExecutiveId, setSalesExecutiveId] = useState<string>('none')
   const [bookings, setBookings] = useState<any[]>([]) 
   const [companyData, setCompanyData] = useState<any>(null)
   
@@ -106,6 +108,16 @@ export default function DistributeVouchersPage() {
     if (challan.reference_person_id) {
       const found = referencePersons.find(rp => rp.id === challan.reference_person_id);
       return found ? found.name : null;
+    }
+    return null;
+  };
+
+  const getSalesExecName = (challan: any) => {
+    if (!challan) return null;
+    if (challan.sales_executive?.full_name) return challan.sales_executive.full_name;
+    if (challan.sales_executive_id) {
+      const found = salesExecutives.find(se => se.user_id === challan.sales_executive_id);
+      return found?.profiles?.full_name || null;
     }
     return null;
   };
@@ -193,6 +205,13 @@ export default function DistributeVouchersPage() {
 
       const { data: refData } = await supabase.from('voucher_reference_persons').select('*').eq('company_id', appUser.company_id).order('name')
       if (refData) setReferencePersons(refData)
+      
+      const { data: execData } = await supabase
+        .from('voucher_incentive_profiles')
+        .select('user_id, current_level, profiles!user_id(id, full_name, role)')
+        .eq('company_id', appUser.company_id)
+        .eq('is_eligible', true)
+      if (execData) setSalesExecutives(execData)
 
       const { data: bData } = await supabase.from('voucher_bookings').select('*').eq('company_id', appUser.company_id).neq('status', 'completed').order('created_at', { ascending: false })
       if (bData) setBookings(bData)
@@ -223,7 +242,7 @@ export default function DistributeVouchersPage() {
       // ✨ UPDATED: Also join voucher_reference_persons so it's directly attached to each record
       const { data: records } = await supabase
         .from('voucher_distributions')
-        .select('*, voucher_distributors(*), voucher_reference_persons(id, name)')
+        .select('*, voucher_distributors(*), voucher_reference_persons(id, name), sales_executive:profiles!sales_executive_id(id, full_name)')
         .eq('company_id', appUser.company_id)
         .order('created_at', { ascending: false })
       if (records) setChallans(records)
@@ -499,16 +518,18 @@ export default function DistributeVouchersPage() {
           booking_id: allocationType === 'vendor' ? activeBookingId : null,
           event_name: allocationType === 'event' ? eventName : null,
           reference_person_id: selectedRefPerson,
+          sales_executive_id: (allocationType === 'vendor' && salesExecutiveId !== 'none') ? salesExecutiveId : null,
           quantity: numQuantity,
           total_amount: allocationType === 'vendor' ? parseFloat(totalFee) : 0,
           payment_mode: allocationType === 'vendor' ? paymentMode : 'N/A',
           delivery_status: allocationType === 'vendor' ? 'pending' : 'delivered', 
           payment_status: allocationType === 'vendor' ? (paymentMode === 'Pending' ? 'pending' : 'paid') : 'paid',
+          payment_received_at: (allocationType === 'vendor' && paymentMode === 'Cash (Received)') ? new Date().toISOString() : null,
           expiry_date: finalExpiryDate,
           delivery_agent: (allocationType === 'vendor' && deliveryAgent && deliveryAgent !== 'none') ? deliveryAgent : null,
           is_birthday_redemption: isBirthdayRedemption
         })
-        .select('*, voucher_distributors(*), voucher_reference_persons(id, name)')
+        .select('*, voucher_distributors(*), voucher_reference_persons(id, name), sales_executive:profiles!sales_executive_id(id, full_name)')
         .single()
 
       if (challanErr) throw challanErr
@@ -597,6 +618,7 @@ export default function DistributeVouchersPage() {
       setSequenceMode('auto')
       setIsBirthdayRedemption(false)
       fetchData()
+      setSalesExecutiveId('none')
 
     } catch (err: any) {
       toast.error(err.message || "Failed to process allocation")
@@ -865,6 +887,30 @@ export default function DistributeVouchersPage() {
                   </SelectContent>
                 </Select>
               </div>
+
+              {allocationType === 'vendor' && (
+                <div className="space-y-1.5 pt-2 border-t border-zinc-100">
+                  <Label className="text-[11px] font-semibold text-indigo-600 uppercase tracking-wider flex items-center gap-1.5">
+                    <User className="w-3.5 h-3.5" /> Sales Executive (Incentive)
+                  </Label>
+                  <Select value={salesExecutiveId} onValueChange={setSalesExecutiveId}>
+                    <SelectTrigger className="h-10 text-sm bg-white border-indigo-200 focus:ring-indigo-500">
+                      <SelectValue placeholder="Assign selling executive..." />
+                    </SelectTrigger>
+                    <SelectContent className="border-indigo-200 max-h-[300px]">
+                      <SelectItem value="none" className="text-zinc-500 italic">No Sales Executive</SelectItem>
+                      {salesExecutives.map(se => (
+                        <SelectItem key={se.user_id} value={se.user_id}>
+                          {se.profiles?.full_name || 'Unknown'}{' '}
+                          <span className="text-[10px] text-zinc-400 uppercase ml-1">
+                            ({se.current_level?.replace('level_', 'L').replace('_', ' ')})
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
 
               <div className="space-y-1.5 pt-3 border-t border-zinc-100">
                 <Label className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider">Source Batch</Label>
@@ -1198,7 +1244,12 @@ export default function DistributeVouchersPage() {
                                   <span className="font-semibold text-xs text-zinc-900 block">{c.voucher_distributors?.distributor_name}</span>
                                 )}
                                 {c.is_birthday_redemption && <span className="text-[9px] font-semibold text-pink-600 uppercase tracking-wider block mt-1">Birthday Rule</span>}
-                              </TableCell>
+                                {getSalesExecName(c) && (
+    <span className="text-[10px] font-semibold text-indigo-600 block mt-0.5">
+      Exec: {getSalesExecName(c)}
+    </span>
+  )}
+                               </TableCell>
                               <TableCell className="text-center font-bold text-xs py-4">{c.quantity}</TableCell>
                               
                               <TableCell className="text-center py-4 whitespace-nowrap print:hidden">
@@ -1412,6 +1463,14 @@ export default function DistributeVouchersPage() {
                   {getReferencePersonName(viewChallan) || 'None'}
                 </span>
               </div>
+              <div className="flex justify-between items-center py-2 border-b border-dashed border-zinc-200">
+  <span className="text-xs font-semibold text-indigo-600 uppercase tracking-wider flex items-center gap-1.5">
+    <User className="w-3.5 h-3.5" /> Sales Executive
+  </span>
+  <span className="font-semibold text-sm text-zinc-900">
+    {getSalesExecName(viewChallan) || 'Unassigned'}
+  </span>
+</div>
               
               <div className="flex justify-between items-center py-2 border-b border-dashed border-zinc-200">
                 <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">Quantity</span>

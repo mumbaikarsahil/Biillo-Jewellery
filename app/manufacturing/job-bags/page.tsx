@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { format } from "date-fns";
 import { 
-  Plus, Search, ChevronRight, ArrowLeft, LayoutDashboard, 
+  Plus, Search, ChevronLeft, ChevronRight, ArrowLeft, LayoutDashboard, 
   RefreshCw, Database, Loader2, Briefcase, User, CheckCircle2,
   Package, Filter, Wand2, CalendarDays, Bell, Wrench,
   Check, Banknote, HardHat, Scale, History
@@ -49,11 +49,36 @@ export default function JobBagPage() {
   const { appUser } = useAuth();
   const router = useRouter();
 
-  const [jobBags, setJobBags] = useState<any[]>([]);
+  // Ledger / KPI / Routing bags (all non-closed bags, chunk-fetched safely past 1000)
+  const [ledgerBags, setLedgerBags] = useState<any[]>([]);
+  // Server-side paginated bags for Active & History tabs
+  const [pagedBags, setPagedBags] = useState<any[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [tableLoading, setTableLoading] = useState(true);
+
   const [karigars, setKarigars] = useState<any[]>([]);
   
   // Pending Routing States
   const [pendingOrders, setPendingOrders] = useState<any[]>([]);
+  const [pendingOrdersCount, setPendingOrdersCount] = useState(0);
+  const [warehouses, setWarehouses] = useState<any[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [orderSearch, setOrderSearch] = useState("");
+  const [debouncedOrderSearch, setDebouncedOrderSearch] = useState("");
+  const [orderBranchFilter, setOrderBranchFilter] = useState("all");
+  const [orderCategoryFilter, setOrderCategoryFilter] = useState("all");
+  const [orderSort, setOrderSort] = useState<"asc" | "desc">("asc"); // Oldest first by default
+  const [orderPage, setOrderPage] = useState(1);
+  const orderPageSize = 15;
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedOrderSearch(orderSearch.trim()), 300);
+    return () => clearTimeout(t);
+  }, [orderSearch]);
+
+  useEffect(() => {
+    setOrderPage(1);
+  }, [debouncedOrderSearch, orderBranchFilter, orderCategoryFilter, orderSort]);
   const [pendingRepairs, setPendingRepairs] = useState<any[]>([]);
   const [pendingRestocks, setPendingRestocks] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,11 +100,15 @@ export default function JobBagPage() {
   const [routingBagId, setRoutingBagId] = useState<string>('new');
   const [isRouting, setIsRouting] = useState(false);
 
-  // Filters & Sorting State
+  // Tabs, Filters, Sorting & Pagination State
+  const [activeTab, setActiveTab] = useState<"bags" | "ledgers" | "history">("bags");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [karigarFilter, setKarigarFilter] = useState("all");
   const [dateSort, setDateSort] = useState("desc");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
 
   const [showCustomCategory, setShowCustomCategory] = useState(false);
   const [showCustomDesign, setShowCustomDesign] = useState(false);
@@ -90,29 +119,61 @@ export default function JobBagPage() {
     issue_date: new Date().toISOString().split('T')[0], expected_return_date: ""
   });
 
-  const fetchData = useCallback(async () => {
+  // Debounce search input (300ms) so typing doesn't spam Supabase
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  // Reset to page 1 whenever filters, search, tab, or pageSize change
+  useEffect(() => {
+    setPage(1);
+  }, [activeTab, debouncedSearch, statusFilter, karigarFilter, dateSort, pageSize]);
+
+  // 1. Fetch Metadata, Routing Queues & Active Ledger (chunked to avoid 1000-row cap)
+  const fetchMetaAndLedger = useCallback(async () => {
     if (!appUser) return;
     setLoading(true);
     try {
-      // ✨ FETCH UPGRADE: Pulling job_bag_items to count pending vs received and check for store requests
-      const [jbRes, kRes, ordRes, repRes, restockRes] = await Promise.all([
-        supabase.from("job_bags").select("*, karigars(full_name), inventory_items(net_weight_g), job_bag_items(id, status, custom_order_id, store_restock_id)").eq("company_id", appUser.company_id),
+      const fetchAllNonClosedBags = async () => {
+        let all: any[] = [];
+        let from = 0;
+        const step = 1000;
+        while (true) {
+          const { data, error } = await supabase
+            .from("job_bags")
+            .select("*, karigars(full_name), inventory_items(net_weight_g), job_bag_items(id, status, custom_order_id, store_restock_id)")
+            .eq("company_id", appUser.company_id)
+            .neq("status", "closed")
+            .order("created_at", { ascending: false })
+            .range(from, from + step - 1);
+
+          if (error) throw error;
+          if (!data || data.length === 0) break;
+          all = all.concat(data);
+          if (data.length < step) break;
+          from += step;
+        }
+        return all;
+      };
+
+      const [nonClosedBags, kRes, ordCountRes, repRes, restockRes, whRes] = await Promise.all([
+        fetchAllNonClosedBags(),
         supabase.from("karigars").select("*").eq("company_id", appUser.company_id).eq("is_active", true),
-        supabase.from("custom_orders").select("*, origin:origin_warehouse_id(name)").eq("company_id", appUser.company_id).eq("status", "pending_manufacturing"),
+        supabase.from("custom_orders").select("id", { count: "exact", head: true }).eq("company_id", appUser.company_id).eq("status", "pending_manufacturing"),
         supabase.from("repair_tickets").select("*, origin:warehouses!repair_tickets_origin_warehouse_id_fkey(name)").eq("company_id", appUser.company_id).eq("status", "received_at_ho"),
-        supabase.from("branch_restock_requests").select("*, warehouses(name)").eq("company_id", appUser.company_id).eq("status", "pending_ho")
+        supabase.from("branch_restock_requests").select("*, warehouses(name)").eq("company_id", appUser.company_id).eq("status", "pending_ho"),
+        supabase.from("warehouses").select("id, name").eq("company_id", appUser.company_id).order("name")
       ]);
 
-      if (jbRes.error) throw jbRes.error;
-      setJobBags(jbRes.data || []);
-
+      setLedgerBags(nonClosedBags);
       if (kRes.error) throw kRes.error;
       setKarigars(kRes.data || []);
 
-      setPendingOrders(ordRes.data || []);
+      setPendingOrdersCount(ordCountRes.count || 0);
       setPendingRepairs(repRes.data || []);
       setPendingRestocks(restockRes.data || []);
-
+      setWarehouses(whRes.data || []);
     } catch (err: any) {
       toast.error(`Error loading workshop data: ${err.message}`);
     } finally {
@@ -120,62 +181,181 @@ export default function JobBagPage() {
     }
   }, [appUser]);
 
+  // 2. Server-Side Paginated Query for Active & History Tables
+  const fetchPagedBags = useCallback(async () => {
+    if (!appUser || activeTab === "ledgers") return;
+    setTableLoading(true);
+    try {
+      const from = (page - 1) * pageSize;
+      const to = from + pageSize - 1;
+
+      let query = supabase
+        .from("job_bags")
+        .select(
+          "*, karigars(full_name), inventory_items(net_weight_g), job_bag_items(id, status, custom_order_id, store_restock_id)",
+          { count: "exact" }
+        )
+        .eq("company_id", appUser.company_id);
+
+      // Tab-level status scope
+      if (activeTab === "bags") {
+        if (statusFilter === "awaiting_issue") query = query.eq("status", "open");
+        else if (statusFilter === "in_progress" || statusFilter === "partially_received") query = query.eq("status", "in_progress");
+        else query = query.in("status", ["open", "in_progress"]);
+      } else if (activeTab === "history") {
+        if (statusFilter === "completed") query = query.eq("status", "completed");
+        else if (statusFilter === "closed") query = query.eq("status", "closed");
+        else query = query.in("status", ["completed", "closed"]);
+      }
+
+      if (karigarFilter !== "all") {
+        query = query.eq("karigar_id", karigarFilter);
+      }
+
+      if (debouncedSearch) {
+        const q = debouncedSearch.replace(/[%_,]/g, "");
+        query = query.or(`job_bag_number.ilike.%${q}%,design_code.ilike.%${q}%,product_category.ilike.%${q}%`);
+      }
+
+      const { data, count, error } = await query
+        .order("created_at", { ascending: dateSort === "asc" })
+        .range(from, to);
+
+      if (error) throw error;
+      setPagedBags(data || []);
+      setTotalCount(count || 0);
+    } catch (err: any) {
+      toast.error(`Error loading job bags: ${err.message}`);
+    } finally {
+      setTableLoading(false);
+    }
+  }, [appUser, activeTab, page, pageSize, statusFilter, karigarFilter, debouncedSearch, dateSort]);
+
+  const fetchPendingOrders = useCallback(async () => {
+    if (!appUser || !isOrdersModalOpen) return;
+    setOrdersLoading(true);
+    try {
+      const from = (orderPage - 1) * orderPageSize;
+      const to = from + orderPageSize - 1;
+
+      let query = supabase
+        .from("custom_orders")
+        .select("*, origin:origin_warehouse_id(name)", { count: "exact" })
+        .eq("company_id", appUser.company_id)
+        .eq("status", "pending_manufacturing");
+
+      if (orderBranchFilter !== "all") {
+        query = query.eq("origin_warehouse_id", orderBranchFilter);
+      }
+      if (orderCategoryFilter !== "all") {
+        query = query.eq("item_category", orderCategoryFilter);
+      }
+      if (debouncedOrderSearch) {
+        const q = debouncedOrderSearch.replace(/[%_,]/g, "");
+        query = query.or(`order_number.ilike.%${q}%,design_reference.ilike.%${q}%,item_category.ilike.%${q}%`);
+      }
+
+      const { data, count, error } = await query
+        .order("created_at", { ascending: orderSort === "asc" })
+        .range(from, to);
+
+      if (error) throw error;
+      setPendingOrders(data || []);
+      setPendingOrdersCount(count || 0);
+    } catch (err: any) {
+      toast.error(`Error loading store requests: ${err.message}`);
+    } finally {
+      setOrdersLoading(false);
+    }
+  }, [appUser, isOrdersModalOpen, orderPage, orderBranchFilter, orderCategoryFilter, debouncedOrderSearch, orderSort]);
+
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    fetchPendingOrders();
+  }, [fetchPendingOrders]);
 
-  // 🚀 CORE ENGINE: Calculates payout & computes item statuses
-  const enrichedJobBags = useMemo(() => {
-    return jobBags.map(bag => {
-      const karigar = karigars.find(k => k.id === bag.karigar_id);
-      const rate = Number(karigar?.default_labor_rate) || 350;
-      const laborType = karigar?.labor_type || 'per_gram';
-      
-      const actualNetWeight = bag.inventory_items?.reduce((sum: number, item: any) => sum + (Number(item.net_weight_g) || 0), 0) || 0;
-      const isFinalWeight = actualNetWeight > 0;
-      const weightUsed = isFinalWeight ? actualNetWeight : (Number(bag.gold_expected_weight_g) || 0);
+  const orderTotalPages = Math.max(1, Math.ceil(pendingOrdersCount / orderPageSize));
 
-      let payout = 0;
-      if (laborType === 'per_piece' || laborType === 'fixed') payout = rate; 
-      else payout = weightUsed * rate; 
+  const fetchData = useCallback(() => {
+    fetchMetaAndLedger();
+    fetchPagedBags();
+  }, [fetchMetaAndLedger, fetchPagedBags]);
 
-      // ✨ NEW: Calculate Item Tracking Stats
-      const totalItems = bag.job_bag_items?.length || 0;
-      const receivedItems = bag.job_bag_items?.filter((i: any) => i.status === 'received').length || 0;
-      const pendingItems = totalItems - receivedItems;
+  useEffect(() => {
+    fetchMetaAndLedger();
+  }, [fetchMetaAndLedger]);
 
-      let computedStatus = bag.status;
-      if (bag.status === 'in_progress' && receivedItems > 0 && pendingItems > 0) computedStatus = 'partially_received';
-      if (bag.status === 'open' && totalItems > 0) computedStatus = 'awaiting_issue';
+  useEffect(() => {
+    fetchPagedBags();
+  }, [fetchPagedBags]);
 
-      return {
-        ...bag,
-        payout,
-        isFinalWeight, 
-        rate_display: `₹${rate}/${laborType === 'per_piece' || laborType === 'fixed' ? 'pc' : 'g'}`,
-        weight_used: weightUsed,
-        labor_type: laborType,
-        totalItems,
-        receivedItems,
-        pendingItems,
-        computedStatus
-      };
+  // Shared enrichment helper
+  const enrichBag = useCallback((bag: any) => {
+    const karigar = karigars.find(k => k.id === bag.karigar_id);
+    const rate = Number(karigar?.default_labor_rate) || 350;
+    const laborType = karigar?.labor_type || 'per_gram';
+    
+    const actualNetWeight = bag.inventory_items?.reduce((sum: number, item: any) => sum + (Number(item.net_weight_g) || 0), 0) || 0;
+    const isFinalWeight = actualNetWeight > 0;
+    const weightUsed = isFinalWeight ? actualNetWeight : (Number(bag.gold_expected_weight_g) || 0);
+
+    const payout = (laborType === 'per_piece' || laborType === 'fixed') ? rate : weightUsed * rate;
+
+    const totalItems = bag.job_bag_items?.length || 0;
+    const receivedItems = bag.job_bag_items?.filter((i: any) => i.status === 'received').length || 0;
+    const pendingItems = totalItems - receivedItems;
+
+    let computedStatus = bag.status;
+    if (bag.status === 'in_progress' && receivedItems > 0 && pendingItems > 0) computedStatus = 'partially_received';
+    if (bag.status === 'open' && totalItems > 0) computedStatus = 'awaiting_issue';
+
+    return {
+      ...bag,
+      payout,
+      isFinalWeight, 
+      rate_display: `₹${rate}/${laborType === 'per_piece' || laborType === 'fixed' ? 'pc' : 'g'}`,
+      weight_used: weightUsed,
+      labor_type: laborType,
+      totalItems,
+      receivedItems,
+      pendingItems,
+      computedStatus
+    };
+  }, [karigars]);
+
+  // Enriched Ledger Bags (for KPIs & Karigar Ledger)
+  const enrichedLedgerBags = useMemo(() => ledgerBags.map(enrichBag), [ledgerBags, enrichBag]);
+
+  // Enriched Paged Bags (for Active & History Tables)
+  const enrichedPagedBags = useMemo(() => {
+    let rows = pagedBags.map(enrichBag);
+
+    // Sub-filter computed status if selected
+    if (statusFilter === "partially_received") {
+      rows = rows.filter(j => j.computedStatus === "partially_received");
+    }
+
+    // Keep store requests pushed to bottom of current page
+    return rows.sort((a, b) => {
+      const aIsStoreReq = a.job_bag_items?.some((i: any) => i.custom_order_id || i.store_restock_id) || false;
+      const bIsStoreReq = b.job_bag_items?.some((i: any) => i.custom_order_id || i.store_restock_id) || false;
+      if (aIsStoreReq && !bIsStoreReq) return 1;
+      if (!aIsStoreReq && bIsStoreReq) return -1;
+      return 0;
     });
-  }, [jobBags, karigars]);
+  }, [pagedBags, enrichBag, statusFilter]);
 
   const karigarLedgers = useMemo(() => {
     return karigars.map(karigar => {
       const rate = Number(karigar.default_labor_rate) || 350; 
       const laborType = karigar.labor_type || 'per_gram';
       
-      const kBags = enrichedJobBags.filter(jb => jb.karigar_id === karigar.id && jb.status !== 'closed');
+      const kBags = enrichedLedgerBags.filter(jb => jb.karigar_id === karigar.id && jb.status !== 'closed');
       const pendingBags = kBags.filter(jb => ['open', 'in_progress'].includes(jb.status));
       const readyBags = kBags.filter(jb => jb.status === 'completed');
 
       const pendingWeight = pendingBags.reduce((sum, jb) => sum + jb.weight_used, 0);
       const readyWeight = readyBags.reduce((sum, jb) => sum + jb.weight_used, 0);
       const totalWeight = pendingWeight + readyWeight;
-      
       const estimatedPay = kBags.reduce((sum, jb) => sum + jb.payout, 0);
 
       return {
@@ -185,12 +365,19 @@ export default function JobBagPage() {
         pendingWeight, readyWeight, totalWeight, estimatedPay
       };
     }).filter(k => k.activeJobs > 0);
-  }, [enrichedJobBags, karigars]);
+  }, [enrichedLedgerBags, karigars]);
 
   const totalPendingGrams = karigarLedgers.reduce((sum, k) => sum + k.pendingWeight, 0);
   const totalReadyGrams = karigarLedgers.reduce((sum, k) => sum + k.readyWeight, 0);
   const totalPendingPayout = karigarLedgers.reduce((sum, k) => sum + k.estimatedPay, 0);
+  const activeBagsCount = useMemo(
+    () => ledgerBags.filter(j => ['open', 'in_progress'].includes(j.status)).length,
+    [ledgerBags]
+  );
 
+  // Keep alias `jobBags` pointing to `ledgerBags` so your 3 routing modals at the bottom work with zero changes
+  const jobBags = ledgerBags;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
   const generateJobRef = () => {
     const randomCode = Math.floor(10000 + Math.random() * 90000);
     setForm(prev => ({ ...prev, job_bag_number: `JB-${randomCode}` }));
@@ -301,40 +488,7 @@ export default function JobBagPage() {
     } finally {
       setIsRouting(false);
     }
-  }
-
-  // 🚀 GLOBAL FILTERING & CUSTOM SORTING
-  const baseFiltered = enrichedJobBags
-    .filter((j) => {
-      const matchSearch = j.job_bag_number.toLowerCase().includes(search.toLowerCase()) || 
-                          (j.design_code && j.design_code.toLowerCase().includes(search.toLowerCase()));
-      
-      let matchStatus = true;
-      if (statusFilter !== "all") {
-         if (statusFilter === 'partially_received') matchStatus = j.computedStatus === 'partially_received';
-         else if (statusFilter === 'awaiting_issue') matchStatus = j.computedStatus === 'awaiting_issue' || j.status === 'open';
-         else matchStatus = j.status === statusFilter;
-      }
-
-      const matchKarigar = karigarFilter === "all" ? true : j.karigar_id === karigarFilter;
-      return matchSearch && matchStatus && matchKarigar;
-    })
-    .sort((a, b) => {
-      // ✨ SORT FIX: Store requests automatically get pushed to the bottom of the list
-      const aIsStoreReq = a.job_bag_items?.some((i: any) => i.custom_order_id || i.store_restock_id) || false;
-      const bIsStoreReq = b.job_bag_items?.some((i: any) => i.custom_order_id || i.store_restock_id) || false;
-      
-      if (aIsStoreReq && !bIsStoreReq) return 1;
-      if (!aIsStoreReq && bIsStoreReq) return -1;
-
-      const dateA = new Date(a.created_at).getTime();
-      const dateB = new Date(b.created_at).getTime();
-      return dateSort === "desc" ? dateB - dateA : dateA - dateB;
-    });
-
-  const activeBags = baseFiltered.filter(j => ['open', 'in_progress'].includes(j.status));
-  const historyBags = baseFiltered.filter(j => ['completed', 'closed'].includes(j.status));
-
+  };
   const getStatusBadge = (status: string, computedStatus: string) => {
     if (computedStatus === 'partially_received') return <Badge variant="outline" className="bg-amber-50 text-amber-600 border-amber-200/50 text-[10px] font-bold px-2 py-0.5 uppercase tracking-widest rounded-lg">Partial Recv.</Badge>;
     if (computedStatus === 'awaiting_issue' || status === 'open') return <Badge variant="outline" className="bg-blue-50 text-blue-600 border-blue-200/50 text-[10px] font-bold px-2 py-0.5 uppercase tracking-widest rounded-lg">Awaiting Issue</Badge>;
@@ -356,7 +510,7 @@ export default function JobBagPage() {
   );
 
   const renderJobBagTable = (bags: any[], isHistory = false) => {
-    if (loading) return <ListSkeleton />;
+    if (tableLoading) return <ListSkeleton/>;
     if (bags.length === 0) return (
       <div className="text-center py-20 bg-white border border-gray-200/60 rounded-2xl shadow-sm">
          <Package className="w-12 h-12 mx-auto mb-4 text-gray-300" strokeWidth={1.5} />
@@ -488,6 +642,53 @@ export default function JobBagPage() {
             </Card>
           ))}
         </div>
+        {/* PAGINATION CONTROLS */}
+        {totalCount > 0 && (
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white border border-gray-200/60 rounded-2xl px-4 py-3 shadow-sm">
+            <div className="flex items-center gap-3 text-xs text-gray-500 font-medium">
+              <span>
+                Showing{" "}
+                <strong className="text-gray-900">{(page - 1) * pageSize + 1}</strong>–
+                <strong className="text-gray-900">{Math.min(page * pageSize, totalCount)}</strong> of{" "}
+                <strong className="text-gray-900">{totalCount.toLocaleString("en-IN")}</strong>
+              </span>
+              <Select value={String(pageSize)} onValueChange={(v) => setPageSize(Number(v))}>
+                <SelectTrigger className="h-8 w-[90px] text-xs font-bold bg-gray-50 border-gray-200 rounded-lg">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="25">25 / pg</SelectItem>
+                  <SelectItem value="50">50 / pg</SelectItem>
+                  <SelectItem value="100">100 / pg</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-3 rounded-lg text-xs font-bold"
+                disabled={page <= 1 || tableLoading}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronLeft className="w-3.5 h-3.5 mr-1" /> Prev
+              </Button>
+              <span className="text-xs font-mono font-bold text-gray-700 px-2">
+                Page {page} / {totalPages}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-3 rounded-lg text-xs font-bold"
+                disabled={page >= totalPages || tableLoading}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Next <ChevronRight className="w-3.5 h-3.5 ml-1" />
+              </Button>
+            </div>
+          </div>
+        )}
       </>
     );
   };
@@ -520,7 +721,11 @@ export default function JobBagPage() {
 
           <Button variant="ghost" size="sm" className="h-9 px-3 text-[13px] font-bold text-gray-600 hover:text-purple-600 hover:bg-purple-50 relative shrink-0 rounded-xl transition-colors" onClick={() => setIsOrdersModalOpen(true)}>
             <div className="flex items-center"><Bell className="h-[18px] w-[18px] sm:mr-2" strokeWidth={1.5} /> <span className="hidden sm:inline">Store Requests</span></div>
-            {pendingOrders.length > 0 && <span className="absolute -top-1.5 -right-1.5 flex items-center justify-center h-4 min-w-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold border-2 border-white shadow-sm z-10">{pendingOrders.length}</span>}
+            {pendingOrdersCount > 0 && (
+  <span className="absolute -top-1.5 -right-1.5 flex items-center justify-center h-4 min-w-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold border-2 border-white shadow-sm z-10">
+    {pendingOrdersCount}
+  </span>
+)}
           </Button>
 
           <Button variant="ghost" size="sm" className="h-9 px-3 text-[13px] font-bold text-gray-600 hover:text-amber-600 hover:bg-amber-50 relative shrink-0 rounded-xl transition-colors" onClick={() => setIsRepairsModalOpen(true)}>
@@ -667,7 +872,7 @@ export default function JobBagPage() {
           </div>
           <div className="p-5 rounded-2xl border border-blue-100 bg-blue-50/50 shadow-sm flex flex-col justify-center">
             <p className="text-[11px] font-bold uppercase tracking-widest text-blue-600 flex items-center mb-1"><Package className="w-3.5 h-3.5 mr-1.5" /> Active Job Bags</p>
-            <p className="text-2xl font-bold tracking-tight text-blue-700">{activeBags.length}</p>
+            <p className="text-2xl font-bold tracking-tight text-blue-700">{activeBagsCount}</p>
           </div>
           <div className="p-5 rounded-2xl border border-indigo-100 bg-indigo-50/50 shadow-sm flex flex-col justify-center">
             <p className="text-[11px] font-bold uppercase tracking-widest text-indigo-600 flex items-center mb-1"><Banknote className="w-3.5 h-3.5 mr-1.5" /> Est. Payouts Owed</p>
@@ -717,7 +922,7 @@ export default function JobBagPage() {
           </div>
         </div>
 
-        <Tabs defaultValue="bags" className="w-full space-y-4">
+        <Tabs value={activeTab} onValueChange={(v: any) => setActiveTab(v)} className="w-full space-y-4">
           <TabsList className="bg-gray-100/50 border border-gray-200/50 rounded-xl h-12 px-1 flex w-full max-w-max overflow-x-auto custom-scrollbar">
             <TabsTrigger value="bags" className="rounded-lg px-6 text-xs font-bold uppercase tracking-widest data-[state=active]:bg-white data-[state=active]:shadow-sm">Active Job Bags</TabsTrigger>
             <TabsTrigger value="ledgers" className="rounded-lg px-6 text-xs font-bold uppercase tracking-widest data-[state=active]:bg-white data-[state=active]:shadow-sm">Karigar Ledger</TabsTrigger>
@@ -777,11 +982,11 @@ export default function JobBagPage() {
           </TabsContent>
 
           <TabsContent value="bags" className="m-0 space-y-4">
-             {renderJobBagTable(activeBags)}
+            {renderJobBagTable(enrichedPagedBags)}
           </TabsContent>
 
           <TabsContent value="history" className="m-0 space-y-4">
-             {renderJobBagTable(historyBags, true)}
+             {renderJobBagTable(enrichedPagedBags, true)}
           </TabsContent>
         </Tabs>
 
@@ -946,81 +1151,251 @@ export default function JobBagPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={isOrdersModalOpen} onOpenChange={setIsOrdersModalOpen}>
-        <DialogContent className="sm:max-w-[550px] p-0 border-none shadow-2xl rounded-2xl bg-white overflow-hidden">
-          <DialogHeader className="bg-purple-50/50 p-6 border-b border-purple-100/50">
-            <DialogTitle className="text-lg font-bold text-purple-900 flex items-center gap-2.5">
-              <CheckCircle2 className="w-5 h-5 text-purple-600" strokeWidth={2} /> Pending Store Requests
-            </DialogTitle>
-            <DialogDescription className="text-xs font-bold text-purple-700/70 mt-1.5">
-              Select a custom order to pull its specifications into a Job Bag.
-            </DialogDescription>
+      <Dialog open={isOrdersModalOpen} onOpenChange={(open) => {
+        setIsOrdersModalOpen(open);
+        if (!open) setSelectedOrder(null);
+      }}>
+        <DialogContent className="sm:max-w-4xl w-[95vw] p-0 border-none shadow-2xl rounded-2xl bg-white overflow-hidden flex flex-col max-h-[85vh] top-[53%] z-[60]">
+          
+          {/* HEADER */}
+          <DialogHeader className="bg-purple-50/70 px-6 py-4 border-b border-purple-100 shrink-0">
+            <div className="flex items-center justify-between pr-6">
+              <div>
+                <DialogTitle className="text-lg font-bold text-purple-950 flex items-center gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-purple-600" strokeWidth={2} />
+                  Pending Store Requests
+                  <Badge className="bg-purple-600 text-white text-[10px] font-mono px-2 py-0.5">
+                    {pendingOrdersCount}
+                  </Badge>
+                </DialogTitle>
+                <DialogDescription className="text-xs font-medium text-purple-700/80 mt-1">
+                  Filter, inspect, and route branch custom orders into active or new Job Bags.
+                </DialogDescription>
+              </div>
+              <Button variant="outline" size="sm" className="h-8 text-xs bg-white border-purple-200 text-purple-700" onClick={fetchPendingOrders}>
+                <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${ordersLoading ? "animate-spin" : ""}`} /> Refresh
+              </Button>
+            </div>
           </DialogHeader>
 
-          <div className="p-0 max-h-[400px] overflow-y-auto custom-scrollbar bg-gray-50">
-            {pendingOrders.length === 0 ? (
-              <div className="p-10 text-center text-gray-400 text-[13px] font-bold">
-                No pending custom orders.
-              </div>
-            ) : (
-              <div className="divide-y divide-gray-100">
-                {pendingOrders.map(order => (
-                  <div 
-                    key={order.id} 
-                    onClick={() => setSelectedOrder(order)}
-                    className={`p-5 cursor-pointer transition-all ${selectedOrder?.id === order.id ? 'bg-purple-50/50 border-l-4 border-purple-500' : 'bg-white hover:bg-gray-50 border-l-4 border-transparent'}`}
-                  >
-                    <div className="flex justify-between items-start mb-2">
-                      <span className="font-mono font-bold text-[13px] text-gray-900">{order.order_number}</span>
-                      <Badge className="bg-purple-100 text-purple-700 border-purple-200 text-[9px] uppercase tracking-widest font-bold px-2">{order.origin?.name}</Badge>
-                    </div>
-                    <div className="text-[13px] font-bold text-gray-800">{order.design_reference}</div>
-                    
-                    <div className="text-xs text-gray-500 mt-1.5 flex flex-col gap-1 font-bold">
-                      <span>Ordered on: <span className="font-bold text-gray-700">{order.created_at ? format(new Date(order.created_at), 'dd MMM yyyy') : 'N/A'}</span></span>
-                      <span>{order.item_category} • <span className="font-bold text-gray-700">{order.expected_gold_g || 'TBD'}g</span> Gold • <span className="font-bold text-gray-700">{order.expected_diamond_cts || 'TBD'}ct</span> Dia</span>
-                    </div>
-                  </div>
+          {/* SMART FILTER BAR */}
+          <div className="px-6 py-3 bg-white border-b border-gray-100 flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-gray-400" />
+              <Input
+                placeholder="Search Order #, Design Ref, Category..."
+                value={orderSearch}
+                onChange={(e) => setOrderSearch(e.target.value)}
+                className="pl-8 h-9 text-xs font-medium bg-gray-50 border-gray-200 rounded-xl"
+              />
+            </div>
+
+            <Select value={orderBranchFilter} onValueChange={setOrderBranchFilter}>
+              <SelectTrigger className="h-9 w-[160px] text-xs font-semibold bg-gray-50 border-gray-200 rounded-xl">
+                <SelectValue placeholder="All Branches" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all" className="text-xs font-bold text-purple-600">All Branches</SelectItem>
+                {warehouses.map((w) => (
+                  <SelectItem key={w.id} value={w.id} className="text-xs font-medium">{w.name}</SelectItem>
                 ))}
-              </div>
-            )}
+              </SelectContent>
+            </Select>
+
+            <Select value={orderCategoryFilter} onValueChange={setOrderCategoryFilter}>
+              <SelectTrigger className="h-9 w-[150px] text-xs font-semibold bg-gray-50 border-gray-200 rounded-xl">
+                <SelectValue placeholder="All Categories" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all" className="text-xs font-bold text-purple-600">All Categories</SelectItem>
+                {STANDARD_CATEGORIES.map((c) => (
+                  <SelectItem key={c} value={c} className="text-xs font-medium">{c}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select value={orderSort} onValueChange={(v: "asc" | "desc") => setOrderSort(v)}>
+              <SelectTrigger className="h-9 w-[135px] text-xs font-semibold bg-gray-50 border-gray-200 rounded-xl">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="asc" className="text-xs font-medium">Oldest First (FIFO)</SelectItem>
+                <SelectItem value="desc" className="text-xs font-medium">Newest First</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
 
-          {selectedOrder && (
-            <div className="p-5 sm:p-6 bg-white border-t border-gray-200 space-y-5 animate-in fade-in slide-in-from-bottom-2">
-              <div className="space-y-2">
-                <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Route to Job Bag</Label>
-                <Select value={routingBagId} onValueChange={setRoutingBagId}>
-                  <SelectTrigger className="h-11 rounded-xl border-gray-200/60 bg-gray-50 text-[13px] font-bold focus:ring-purple-500/20 focus:border-purple-500 shadow-sm transition-all hover:bg-gray-100">
-                    <SelectValue placeholder="Select target Job Bag..." />
-                  </SelectTrigger>
-                  <SelectContent className="rounded-xl shadow-lg border-gray-100 p-1">
-                    <SelectItem value="new" className="font-bold text-purple-600 rounded-lg py-2 focus:bg-purple-50 focus:text-purple-700">
-                      + Create New Job Bag
-                    </SelectItem>
-                    <Separator className="my-1 bg-gray-100" />
-                    {jobBags.filter(j => j.status !== 'completed').map(bag => (
-                      <SelectItem key={bag.id} value={bag.id} className="font-bold text-gray-700 rounded-lg py-2 focus:bg-gray-50">
-                        Attach to {bag.job_bag_number}
-                      </SelectItem>
+          {/* SPLIT-PANE BODY */}
+          <div className="flex-1 grid grid-cols-1 md:grid-cols-12 overflow-hidden min-h-[380px]">
+            
+            {/* LEFT PANE: PAGINATED LIST */}
+            <div className="md:col-span-7 flex flex-col border-r border-gray-100 bg-gray-50/50 overflow-hidden">
+              <div className="flex-1 overflow-y-auto custom-scrollbar divide-y divide-gray-100">
+                {ordersLoading ? (
+                  <div className="p-6 space-y-3">
+                    {Array.from({ length: 5 }).map((_, i) => (
+                      <Skeleton key={i} className="h-20 w-full rounded-xl bg-white" />
                     ))}
-                  </SelectContent>
-                </Select>
+                  </div>
+                ) : pendingOrders.length === 0 ? (
+                  <div className="p-12 text-center text-gray-400 text-xs font-bold uppercase tracking-widest">
+                    No matching store requests found
+                  </div>
+                ) : (
+                  pendingOrders.map((order) => {
+                    const isSelected = selectedOrder?.id === order.id;
+                    return (
+                      <div
+                        key={order.id}
+                        onClick={() => setSelectedOrder(order)}
+                        className={`p-4 cursor-pointer transition-all border-l-4 ${
+                          isSelected
+                            ? "bg-purple-50/80 border-purple-600"
+                            : "bg-white hover:bg-gray-50 border-transparent"
+                        }`}
+                      >
+                        <div className="flex justify-between items-start gap-2 mb-1.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-xs text-gray-900">{order.order_number}</span>
+                            <Badge variant="outline" className="text-[9px] uppercase font-bold bg-gray-50 text-gray-600 border-gray-200">
+                              {order.item_category || "Custom"}
+                            </Badge>
+                          </div>
+                          <Badge className="bg-purple-100 text-purple-700 border-purple-200 text-[9px] uppercase tracking-wider font-bold px-2">
+                            {order.origin?.name || "Branch"}
+                          </Badge>
+                        </div>
+
+                        <div className="text-xs font-bold text-gray-800 truncate">{order.design_reference || "No Design Ref"}</div>
+
+                        <div className="flex items-center justify-between text-[11px] text-gray-500 mt-2">
+                          <span className="font-mono">
+                            <strong className="text-gray-700">{order.expected_gold_g || "TBD"}g</strong> Gold •{" "}
+                            <strong className="text-gray-700">{order.expected_diamond_cts || "TBD"}ct</strong> Dia
+                          </span>
+                          <span className="text-[10px] font-medium text-gray-400">
+                            {order.created_at ? format(new Date(order.created_at), "dd MMM yyyy") : "N/A"}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
 
-              <div className="flex gap-3 pt-2">
-                <Button variant="outline" className="flex-1 h-11 rounded-xl text-xs font-bold uppercase tracking-widest text-gray-500 border-gray-200 hover:bg-gray-100 transition-colors" onClick={() => {setSelectedOrder(null); setIsOrdersModalOpen(false)}}>Cancel</Button>
-                <Button 
-                  onClick={() => handleRouteItem('order')}
-                  disabled={isRouting}
-                  className="flex-1 h-11 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs uppercase tracking-widest shadow-sm transition-colors"
-                >
-                  {isRouting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
-                  Process Order
-                </Button>
+              {/* PAGINATION FOOTER */}
+              <div className="px-4 py-2.5 bg-white border-t border-gray-200 flex items-center justify-between shrink-0">
+                <span className="text-[11px] font-medium text-gray-500">
+                  Page <strong className="text-gray-900">{orderPage}</strong> of{" "}
+                  <strong className="text-gray-900">{orderTotalPages}</strong>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-[11px] font-bold rounded-lg"
+                    disabled={orderPage <= 1 || ordersLoading}
+                    onClick={() => setOrderPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5 mr-0.5" /> Prev
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-[11px] font-bold rounded-lg"
+                    disabled={orderPage >= orderTotalPages || ordersLoading}
+                    onClick={() => setOrderPage((p) => Math.min(orderTotalPages, p + 1))}
+                  >
+                    Next <ChevronRight className="w-3.5 h-3.5 ml-0.5" />
+                  </Button>
+                </div>
               </div>
             </div>
-          )}
+
+            {/* RIGHT PANE: SELECTED ORDER SPECS & ROUTING */}
+            <div className="md:col-span-5 p-5 bg-white flex flex-col justify-between overflow-y-auto">
+              {!selectedOrder ? (
+                <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-gray-400">
+                  <Package className="w-10 h-10 mb-3 text-gray-200" strokeWidth={1.5} />
+                  <p className="text-xs font-bold uppercase tracking-widest text-gray-500">Select a Request</p>
+                  <p className="text-[11px] text-gray-400 mt-1">
+                    Click any store order on the left to inspect its specs and route it to a Job Bag.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-5 flex-1 flex flex-col">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-purple-600">Selected Order</span>
+                      <span className="text-[10px] font-mono text-gray-400">
+                        {selectedOrder.created_at ? format(new Date(selectedOrder.created_at), "dd MMM yyyy") : ""}
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-purple-50/50 border border-purple-100 space-y-1.5">
+                      <div className="font-mono font-bold text-sm text-gray-900">{selectedOrder.order_number}</div>
+                      <div className="text-xs font-bold text-purple-900">{selectedOrder.design_reference || "Standard Design"}</div>
+                      <div className="text-[11px] text-gray-600">
+                        Branch: <strong>{selectedOrder.origin?.name || "N/A"}</strong> • Category: <strong>{selectedOrder.item_category || "N/A"}</strong>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="p-3 rounded-xl bg-gray-50 border border-gray-100">
+                        <span className="text-[9px] font-bold uppercase text-gray-400 block">Expected Gold</span>
+                        <span className="font-mono font-bold text-sm text-gray-900">{selectedOrder.expected_gold_g || "TBD"} g</span>
+                      </div>
+                      <div className="p-3 rounded-xl bg-gray-50 border border-gray-100">
+                        <span className="text-[9px] font-bold uppercase text-gray-400 block">Expected Diamond</span>
+                        <span className="font-mono font-bold text-sm text-gray-900">{selectedOrder.expected_diamond_cts || "TBD"} ct</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <Separator className="bg-gray-100" />
+
+                  <div className="space-y-2 mt-auto">
+                    <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Route to Job Bag</Label>
+                    <Select value={routingBagId} onValueChange={setRoutingBagId}>
+                      <SelectTrigger className="h-10 rounded-xl border-gray-200 bg-gray-50 text-xs font-bold">
+                        <SelectValue placeholder="Select target Job Bag..." />
+                      </SelectTrigger>
+                      <SelectContent className="rounded-xl max-h-[240px]">
+                        <SelectItem value="new" className="font-bold text-purple-600 py-2">
+                          + Create New Job Bag
+                        </SelectItem>
+                        <Separator className="my-1 bg-gray-100" />
+                        {jobBags.filter((j) => j.status !== "completed").map((bag) => (
+                          <SelectItem key={bag.id} value={bag.id} className="font-bold text-gray-700 py-2 text-xs">
+                            Attach to {bag.job_bag_number} ({bag.product_category})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+
+                    <div className="flex gap-2.5 pt-3">
+                      <Button
+                        variant="outline"
+                        className="flex-1 h-10 rounded-xl text-xs font-bold uppercase tracking-wider text-gray-500"
+                        onClick={() => setSelectedOrder(null)}
+                      >
+                        Clear
+                      </Button>
+                      <Button
+                        onClick={() => handleRouteItem("order")}
+                        disabled={isRouting}
+                        className="flex-1 h-10 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs uppercase tracking-wider shadow-sm"
+                      >
+                        {isRouting && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+                        Process Order
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+          </div>
         </DialogContent>
       </Dialog>
     </div>

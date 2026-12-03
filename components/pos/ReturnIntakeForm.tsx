@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Undo2, Search, Keyboard, Loader2, Package, Scale, Gem, AlertCircle, CheckCircle, ArrowLeft } from 'lucide-react'
+import { Undo2, Search, Keyboard, Loader2, Package, Scale, Gem, AlertCircle, CheckCircle, ArrowLeft, Ticket } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
@@ -122,6 +122,9 @@ export function ReturnIntakeForm({ details, setDetails, appUser }: ReturnIntakeF
  useEffect(() => {
   let cost = parseFloat(articleCost) || 0
   let discount = parseFloat(discountApplied) || 0
+  let voucherDiscountShare = 0
+  let regularDiscountShare = 0
+  let hasVoucherDiscount = false
   const percent = parseFloat(returnPercent) || 70
 
   let physicalDetails: any = { is_external_item: true }
@@ -135,8 +138,13 @@ export function ReturnIntakeForm({ details, setDetails, appUser }: ReturnIntakeF
     cost = selectedObjs.reduce((sum, i) => sum + Number(i.rate || 0), 0)
     
     const proportion = invoiceData.subtotal > 0 ? (cost / invoiceData.subtotal) : 1
-    const totalInvoiceDiscount = (Number(invoiceData.discount_amount) || 0) + (Number(invoiceData.voucher_discount) || 0)
-    discount = totalInvoiceDiscount * proportion
+    const invRegularDisc = Number(invoiceData.discount_amount) || 0
+    const invVoucherDisc = Number(invoiceData.voucher_discount) || 0
+
+    hasVoucherDiscount = invVoucherDisc > 0
+    regularDiscountShare = invRegularDisc * proportion
+    voucherDiscountShare = invVoucherDisc * proportion
+    discount = regularDiscountShare + voucherDiscountShare
 
     const aggGross = selectedObjs.reduce((sum, i) => sum + Number(i.inventory_items?.gross_weight_g || 0), 0)
     const aggNet = selectedObjs.reduce((sum, i) => sum + Number(i.inventory_items?.net_weight_g || 0), 0)
@@ -179,6 +187,9 @@ export function ReturnIntakeForm({ details, setDetails, appUser }: ReturnIntakeF
     selectedSystemItems,
     articleCost: cost,
     discountApplied: discount,
+    hasVoucherDiscount,
+    voucherDiscountApplied: voucherDiscountShare,
+    regularDiscountApplied: regularDiscountShare,
     paidValue: paidValue,
     returnPercent: percent,
     calculatedRefund: refundValue,
@@ -260,6 +271,26 @@ export function ReturnIntakeForm({ details, setDetails, appUser }: ReturnIntakeF
                   <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
                   Invoice verified. Select the specific items being returned:
                 </div>
+                {Number(invoiceData?.voucher_discount) > 0 ? (
+                  <div className="bg-purple-50 text-purple-900 border border-purple-200 p-3 rounded-lg flex items-start gap-2.5 text-xs">
+                    <Ticket className="w-4 h-4 text-purple-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block">Voucher Discount Applied on Original Purchase</span>
+                      <span className="text-[11px] text-purple-700">
+                        Customer received a voucher discount of{" "}
+                        <strong>₹{Number(invoiceData.voucher_discount).toLocaleString('en-IN')}</strong> on this invoice
+                        {details.voucherDiscountApplied > 0 && (
+                          <> (<strong>₹{details.voucherDiscountApplied.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong> on selected item(s))</>
+                        )}.
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-slate-100 text-slate-600 border border-slate-200 px-3 py-2 rounded-lg flex items-center gap-2 text-[11px] font-medium">
+                    <Ticket className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    No voucher discount was used on this invoice.
+                  </div>
+                )}
                 
                 <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-[200px] overflow-y-auto">
                   {invoiceItems.map((item: any) => (
@@ -468,6 +499,14 @@ export function ReturnIntakeForm({ details, setDetails, appUser }: ReturnIntakeF
                     onChange={e => setDiscountApplied(e.target.value)} 
                     disabled={flowState === 'found'} 
                   />
+                  {flowState === 'found' && (
+                    <p className="text-[10px] text-slate-500 font-medium">
+                      Regular: ₹{(details.regularDiscountApplied || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })} •{" "}
+                      <span className={details.hasVoucherDiscount ? "text-purple-700 font-bold" : ""}>
+                        Voucher: ₹{(details.voucherDiscountApplied || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                      </span>
+                    </p>
+                  )}
                 </div>
               </div>
 

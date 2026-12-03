@@ -6,6 +6,7 @@ import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from 'sonner'
+import { supabase } from '@/lib/supabaseClient'
 
 // Pre-defined Catalog Options
 const CATEGORIES = ['Ring', 'Necklace', 'Earrings', 'Bangle', 'Bracelet', 'Pendant', 'Chain', 'Scrap', 'Coins/Bars']
@@ -17,6 +18,10 @@ export function VoucherExchangePanel(props: any) {
   const [isSearching, setIsSearching] = useState(false)
   const [showManualOverride, setShowManualOverride] = useState(false)
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [invoiceDiscountInfo, setInvoiceDiscountInfo] = useState<{
+    voucherDiscount: number
+    manualDiscount: number
+  } | null>(null)
   
   // Physical Details State
   const [itemCategory, setItemCategory] = useState('')
@@ -41,6 +46,7 @@ export function VoucherExchangePanel(props: any) {
     if (!props.exchangeInvoiceNo.trim()) return toast.error("Please enter an invoice number.")
     
     setIsSearching(true)
+    setInvoiceDiscountInfo(null)
     try {
       const success = await props.handleFetchExchangeItem()
       
@@ -49,6 +55,20 @@ export function VoucherExchangePanel(props: any) {
         toast.info("System bill not found. Please enter details manually.")
       } else {
         setShowManualOverride(false)
+
+        // Fetch discount breakdown for the status line
+        const { data: inv } = await supabase
+          .from('invoices')
+          .select('discount_amount, voucher_discount')
+          .ilike('invoice_number', props.exchangeInvoiceNo.trim())
+          .maybeSingle()
+
+        if (inv) {
+          setInvoiceDiscountInfo({
+            voucherDiscount: Number(inv.voucher_discount) || 0,
+            manualDiscount: Number(inv.discount_amount) || 0,
+          })
+        }
       }
     } catch (err) {
       setShowManualOverride(true)
@@ -111,6 +131,7 @@ export function VoucherExchangePanel(props: any) {
     setGrossWeight('')
     setNetWeight('')
     setStoneWeight('0')
+    setInvoiceDiscountInfo(null)
     setItemCategory('')
     if (props.setExchangePhysicalDetails) {
       props.setExchangePhysicalDetails(null)
@@ -231,6 +252,7 @@ export function VoucherExchangePanel(props: any) {
                   onChange={(e) => {
                     props.setExchangeInvoiceNo(e.target.value);
                     setShowManualOverride(false);
+                    setInvoiceDiscountInfo(null);
                   }} 
                   onKeyDown={(e) => e.key === 'Enter' && handleSmartFetch()} 
                   disabled={activeExchangeValue > 0}
@@ -253,6 +275,30 @@ export function VoucherExchangePanel(props: any) {
                     {isSearching ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : 'Search'}
                   </Button>
                 )}
+
+                {/* ORIGINAL INVOICE DISCOUNT STATUS LINE */}
+              {invoiceDiscountInfo && activeExchangeValue > 0 && (
+                <div
+                  className={`flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border ${
+                    invoiceDiscountInfo.voucherDiscount > 0
+                      ? 'bg-purple-50 text-purple-800 border-purple-200'
+                      : invoiceDiscountInfo.manualDiscount > 0
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                  }`}
+                >
+                  <Ticket className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {invoiceDiscountInfo.voucherDiscount > 0 && invoiceDiscountInfo.manualDiscount > 0
+                      ? `Voucher discount (₹${invoiceDiscountInfo.voucherDiscount.toLocaleString('en-IN')}) & Manual discount (₹${invoiceDiscountInfo.manualDiscount.toLocaleString('en-IN')}) were given.`
+                      : invoiceDiscountInfo.voucherDiscount > 0
+                      ? `Voucher discount was given (₹${invoiceDiscountInfo.voucherDiscount.toLocaleString('en-IN')}).`
+                      : invoiceDiscountInfo.manualDiscount > 0
+                      ? `Normal manual discount was given (₹${invoiceDiscountInfo.manualDiscount.toLocaleString('en-IN')}).`
+                      : 'No voucher or manual discount was given on this invoice.'}
+                  </span>
+                </div>
+              )}
               </div>
 
               {/* MANUAL OVERRIDE TRIGGER */}

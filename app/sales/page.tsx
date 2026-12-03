@@ -322,12 +322,23 @@ export default function AccountsMasterPage() {
       const prevAdvance = Number(orderToAdvance.advance_paid) || 0;
       const newAdvance = prevAdvance + amt;
       
-      const prevHistory = Array.isArray(orderToAdvance.advance_history) ? orderToAdvance.advance_history : [];
+      const prevHistory = Array.isArray(orderToAdvance.advance_history) ? [...orderToAdvance.advance_history] : [];
+
+      // Backfill the original advance if this order was created before history tracking
+      if (prevHistory.length === 0 && prevAdvance > 0) {
+        prevHistory.push({
+          date: orderToAdvance.created_at,
+          amount: prevAdvance,
+          mode: orderToAdvance.payment_mode || 'CASH',
+          recorded_by: orderToAdvance.created_by || null,
+        });
+      }
+
       const newHistoryEntry = {
-          date: new Date().toISOString(),
-          amount: amt,
-          mode: advanceMode,
-          recorded_by: appUser?.id
+        date: new Date().toISOString(),
+        amount: amt,
+        mode: advanceMode,
+        recorded_by: appUser?.id,
       };
       const newHistory = [...prevHistory, newHistoryEntry];
 

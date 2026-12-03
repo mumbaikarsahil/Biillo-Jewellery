@@ -1411,9 +1411,14 @@ function StoreManager() {
             
             <div className="flex justify-end gap-2 pt-4 border-t">
               <button onClick={() => setIsModalOpen(false)} className="px-4 py-2 text-sm text-slate-600">Cancel</button>
-              <button onClick={handleSave} disabled={isSaving} className="bg-[#4A1F58] text-white px-4 py-2 rounded text-sm flex items-center gap-2">
-                {isSaving && <Loader2 className="w-3 h-3 animate-spin"/>} Save Location
-              </button>
+              <button
+  onClick={handleSave}
+  disabled={isSaving || isUploading}
+  className="bg-[#4A1F58] text-white px-4 py-2 rounded text-sm flex items-center gap-2 disabled:opacity-50"
+>
+  {(isSaving || isUploading) && <Loader2 className="w-3 h-3 animate-spin" />}
+  {isUploading ? "Uploading..." : "Save Location"}
+</button>
             </div>
           </div>
         </div>

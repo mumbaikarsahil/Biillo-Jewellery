@@ -122,6 +122,17 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
     const roundOff = data.roundOffAmount || data.roundOff || 0 
 
     const exchangeVal = data.exchangeValue || 0
+    const exchangeNoteText = String(data.exchangeNotes || data.exchange_notes || '');
+    let exchangeDiscountSuffix = data.exchangeDiscountMeta?.label || '';
+    if (!exchangeDiscountSuffix && exchangeNoteText) {
+      const lower = exchangeNoteText.toLowerCase();
+      if (lower.includes('voucher & manual')) exchangeDiscountSuffix = 'with Voucher & Manual Discount';
+      else if (lower.includes('voucher discount')) exchangeDiscountSuffix = 'with Voucher Discount';
+      else if (lower.includes('manual discount')) exchangeDiscountSuffix = 'with Manual Discount';
+    }
+    const exchangeCreditLabel = exchangeDiscountSuffix
+      ? `Exchange Credit (${exchangeDiscountSuffix})`
+      : 'Exchange Credit';
     const handlingFee = data.handlingFee || 0
     const effectiveVoucherCredit = data.voucherAmount || 0 
 
@@ -393,30 +404,67 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
                   </tr>
                 </tbody>
               </table>
-            ) : mode === 'repair' && repair ? (
-              <div className="space-y-4">
-                <table className="w-full text-sm">
-                  <thead className={themeBgPrimary}>
-                    <tr>
-                      <th className="p-2.5 text-left font-semibold rounded-tl-md">Repair Item Description</th>
-                      <th className="p-2.5 text-center font-semibold w-32">Gross Wt.</th>
-                      <th className="p-2.5 text-center font-semibold w-32 rounded-tr-md">Purity</th>
-                    </tr>
-                  </thead>
-                  <tbody className="border-b border-slate-200">
-                    <tr className="h-16 text-center bg-white border-x border-slate-200">
-                      <td className="p-2.5 text-left">
-                        <p className="font-bold text-[13px] text-slate-800">
-                          [{repair.purity || '22K'}] {String(repair.purity || '').toLowerCase().includes('silver') ? 'Silver Diamond Jewellery' : 'Gold Diamond Jewellery'}
-                        </p>
-                        <p className="text-[10px] text-slate-500 mt-1 uppercase tracking-wide">{repair.itemDescription}</p>
-                      </td>
-                      <td className="p-2.5 font-bold text-lg text-slate-800">{Number(repair.grossWeight).toFixed(3)} g</td>
-                      <td className="p-2.5 font-semibold text-slate-700 uppercase">{repair.purity}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
+           ) : mode === 'repair' && repair ? (
+            (() => {
+              const diaWt = Number(repair.diamond_weight_cts ?? repair.diamondWeight ?? 0);
+              const diaClarity = repair.diamond_clarity || repair.diamondClarity;
+              const diaColor = repair.diamond_color || repair.diamondColor;
+              const diaShape = repair.diamond_shape || repair.diamondShape;
+              const diaProps = [diaClarity, diaColor, diaShape].filter(Boolean).join(' / ');
+              const defectText = repair.defect_notes || repair.defectNotes;
+
+              return (
+                <div className="space-y-3">
+                  <table className="w-full text-sm">
+                    <thead className={themeBgPrimary}>
+                      <tr>
+                        <th className="p-2.5 text-left font-semibold rounded-tl-md">Repair Item Description</th>
+                        <th className="p-2.5 text-center font-semibold w-28">Gross Wt.</th>
+                        <th className="p-2.5 text-center font-semibold w-32">Diamond Wt.</th>
+                        <th className="p-2.5 text-center font-semibold w-24 rounded-tr-md">Purity</th>
+                      </tr>
+                    </thead>
+                    <tbody className="border-b border-slate-200">
+                      <tr className="h-16 text-center bg-white border-x border-slate-200">
+                        <td className="p-2.5 text-left">
+                          <p className="font-bold text-[13px] text-slate-800">
+                            [{repair.purity || '22K'}] {String(repair.purity || '').toLowerCase().includes('silver') ? 'Silver Diamond Jewellery' : 'Gold Diamond Jewellery'}
+                          </p>
+                          <p className="text-[10px] text-slate-500 mt-1 uppercase tracking-wide">
+                            {repair.itemDescription || repair.item_description}
+                          </p>
+                        </td>
+                        <td className="p-2.5 font-bold text-base text-slate-800">
+                          {Number(repair.grossWeight ?? repair.gross_weight_g ?? 0).toFixed(3)} g
+                        </td>
+                        <td className="p-2.5">
+                          <div className="font-bold text-base text-slate-800">
+                            {diaWt > 0 ? `${diaWt.toFixed(2)} cts` : '--'}
+                          </div>
+                          {diaProps && (
+                            <div className="text-[10px] font-semibold text-slate-500 uppercase mt-0.5">
+                              {diaProps}
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-2.5 font-semibold text-slate-700 uppercase">{repair.purity}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  {defectText && (
+                    <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-left">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
+                        Defect Notes / Instructions
+                      </span>
+                      <p className="text-xs font-medium text-slate-800 whitespace-pre-wrap leading-snug">
+                        {defectText}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              );
+            })()
             ) : (
               <table className="w-full text-sm">
                 <thead className={themeBgPrimary}>
@@ -543,7 +591,7 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
 
                   {exchangeVal > 0 && (
                     <div className={`flex justify-between ${themeTextSecondary}`}>
-                      <span>Exchange Credit</span>
+                      <span>{exchangeCreditLabel}</span>
                       <span>- ₹ {exchangeVal.toLocaleString('en-IN')}</span>
                     </div>
                   )}
@@ -588,12 +636,29 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
                     <span>₹ {(data.finalTotal || 0).toLocaleString('en-IN')}</span>
                   </div>
                   
-                  {customAdvancePaid > 0 && (
+                  {data.advance_history?.length > 0 ? (
+                    <div className="pt-1 mt-1 border-t border-slate-200 space-y-0.5">
+                      {data.advance_history.map((adv: any, i: number) => (
+                        <div key={i} className="flex justify-between items-center text-emerald-700 text-xs font-medium">
+                          <span>
+                            {i === 0 ? 'Initial Advance' : `Addl. Advance #${i}`} ({String(adv.mode || 'CASH').toUpperCase()}) • {formatDate(adv.date)}
+                          </span>
+                          <span className="tabular-nums font-bold">- ₹ {Number(adv.amount || 0).toLocaleString('en-IN')}</span>
+                        </div>
+                      ))}
+                      {data.advance_history.length > 1 && (
+                        <div className="flex justify-between text-emerald-700 font-bold text-xs pt-1 border-t border-dashed border-emerald-200">
+                          <span>Total Advance Received</span>
+                          <span>- ₹ {customAdvancePaid.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : customAdvancePaid > 0 ? (
                     <div className="flex justify-between text-emerald-600 font-bold mt-1">
-                      <span>Advance Received Today</span>
+                      <span>Advance Received</span>
                       <span>- ₹ {customAdvancePaid.toLocaleString('en-IN')}</span>
                     </div>
-                  )}
+                  ) : null}
 
                   {appliedKitty > 0 && (
                     <div className="flex justify-between items-center text-purple-600 font-bold mt-1">
@@ -653,7 +718,7 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
                        {manualDiscount > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Manual Discount</span><span>- ₹ {manualDiscount?.toLocaleString('en-IN')}</span></div>}
                        {referralDiscount > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Referral Discount (10%)</span><span>- ₹ {referralDiscount?.toLocaleString('en-IN')}</span></div>}
                        {appliedPoints > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Loyalty Points Redeemed</span><span>- ₹ {appliedPoints?.toLocaleString('en-IN')}</span></div>}
-                       {exchangeVal > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Exchange Credit</span><span>- ₹ {exchangeVal?.toLocaleString('en-IN')}</span></div>}
+                       {exchangeVal > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>{exchangeCreditLabel}</span><span>- ₹ {exchangeVal?.toLocaleString('en-IN')}</span></div>}
                        {effectiveVoucherCredit > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Voucher Credit</span><span>- ₹ {effectiveVoucherCredit?.toLocaleString('en-IN')}</span></div>}
                     </div>
                   )}
@@ -702,7 +767,7 @@ export const InvoicePrintTemplate = forwardRef<HTMLDivElement, InvoicePrintTempl
                        {manualDiscount > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Manual Discount</span><span>- ₹ {manualDiscount?.toLocaleString('en-IN')}</span></div>}
                        {referralDiscount > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Referral Discount (10%)</span><span>- ₹ {referralDiscount?.toLocaleString('en-IN')}</span></div>}
                        {appliedPoints > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Loyalty Points Redeemed</span><span>- ₹ {appliedPoints?.toLocaleString('en-IN')}</span></div>}
-                       {exchangeVal > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Exchange Credit</span><span>- ₹ {exchangeVal?.toLocaleString('en-IN')}</span></div>}
+                       {exchangeVal > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>{exchangeCreditLabel}</span><span>- ₹ {exchangeVal?.toLocaleString('en-IN')}</span></div>}
                        {effectiveVoucherCredit > 0 && <div className={`flex justify-between ${themeTextSecondary}`}><span>Voucher Credit</span><span>- ₹ {effectiveVoucherCredit?.toLocaleString('en-IN')}</span></div>}
                     </div>
                   )}

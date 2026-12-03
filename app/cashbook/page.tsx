@@ -98,24 +98,50 @@ export default function DailyCashbook() {
       const startOfDay = `${date}T00:00:00.000Z`;
       const endOfDay = `${date}T23:59:59.999Z`;
 
-      // 1. Fetch Auto-Transactions (Invoices)
-      const { data: invData } = await supabase.from('invoices')
-        .select('invoice_number, final_total, advance_adjusted, kitty_payment, wallet_payment, payment_mode, split_payments, customers(full_name)')
+      // 1. Fetch Auto-Transactions (Invoices — include voucher_code & voucher_discount)
+      const { data: invData } = await supabase
+        .from('invoices')
+        .select('invoice_number, final_total, advance_adjusted, kitty_payment, wallet_payment, payment_mode, split_payments, voucher_code, voucher_discount, customers(full_name)')
         .eq('warehouse_id', selectedLocation)
         .gte('created_at', startOfDay)
         .lte('created_at', endOfDay)
         .neq('status', 'CANCELLED');
 
-      // 2. Fetch Advances directly from Custom Orders
-      const { data: ordData, error: ordErr } = await supabase.from('custom_orders')
-        .select('order_number, advance_paid, customers(full_name)')
-        .eq('origin_warehouse_id', selectedLocation)
+      // 2. Fetch Custom Order Payments collected TODAY (decoupled from join to avoid FK errors)
+      const { data: rawOrdPayments, error: ordErr } = await supabase
+        .from('custom_order_payments')
+        .select('id, order_id, amount, payment_mode, created_at')
         .gte('created_at', startOfDay)
         .lte('created_at', endOfDay)
-        .gt('advance_paid', 0);
+        .gt('amount', 0);
 
+      if (ordErr) {
+        console.error("Order Advances Fetch Error:", ordErr.message, ordErr.code, ordErr.details);
+      }
+
+      let ordPayData: any[] = [];
+      if (rawOrdPayments && rawOrdPayments.length > 0) {
+        const orderIds = Array.from(new Set(rawOrdPayments.map((p: any) => p.order_id).filter(Boolean)));
+        const { data: matchedOrders, error: matchErr } = await supabase
+          .from('custom_orders')
+          .select('id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount')
+          .in('id', orderIds)
+          .eq('origin_warehouse_id', selectedLocation)
+          .neq('status', 'CANCELLED');
+
+        if (matchErr) {
+          console.error("Matched Custom Orders Error:", matchErr.message, matchErr.code);
+        }
+
+        const orderMap = Object.fromEntries((matchedOrders || []).map((o: any) => [o.id, o]));
+        ordPayData = rawOrdPayments
+          .filter((p: any) => orderMap[p.order_id])
+          .map((p: any) => ({ ...p, custom_orders: orderMap[p.order_id] }));
+      }
+      
       // 3. Fetch Harvesting Plan (HP) / Kitty Installments
-      const { data: kittyData, error: kittyErr } = await supabase.from('kitty_installments')
+      const { data: kittyData, error: kittyErr } = await supabase
+        .from('kitty_installments')
         .select(`
           amount_paid,
           payment_mode,
@@ -129,86 +155,196 @@ export default function DailyCashbook() {
         .lte('payment_date', endOfDay);
 
       if (ordErr) console.error("Order Advances Fetch Error:", ordErr);
-      if (kittyErr) console.error("Kitty Fetch Error:", kittyErr);
+      if (kittyErr) console.error("Kitty Fetch Error:", kittyErr.message, kittyErr.code);
+
+      // 4. Resolve Voucher -> Distributor Name & Sales Executive Name
+      const voucherCodes = Array.from(
+        new Set(
+          [
+            ...(invData || []).map((i: any) => i.voucher_code),
+            ...(ordPayData || []).map((p: any) => {
+              const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
+              return ord?.voucher_code;
+            }),
+          ]
+            .filter((c): c is string => Boolean(c && c !== 'ORD-VOUCHER'))
+            .map((c) => c.trim())
+        )
+      );
+
+      const voucherLookup: Record<string, { distributorName: string; salesExecName: string }> = {};
+
+      if (voucherCodes.length > 0) {
+        const { data: voucherRows } = await supabase
+          .from('vouchers')
+          .select('code, voucher_distributors(distributor_name), voucher_distributions(sales_executive_id)')
+          .in('code', voucherCodes);
+
+        const execIds = Array.from(
+          new Set(
+            (voucherRows || [])
+              .map((v: any) => {
+                const distObj = Array.isArray(v.voucher_distributions)
+                  ? v.voucher_distributions[0]
+                  : v.voucher_distributions;
+                return distObj?.sales_executive_id;
+              })
+              .filter(Boolean)
+          )
+        );
+
+        const execNameMap: Record<string, string> = {};
+        if (execIds.length > 0) {
+          const { data: profRows } = await supabase
+            .from('profiles')
+            .select('id, full_name')
+            .in('id', execIds);
+          (profRows || []).forEach((p: any) => {
+            execNameMap[p.id] = p.full_name;
+          });
+        }
+
+        (voucherRows || []).forEach((v: any) => {
+          const distributorObj = Array.isArray(v.voucher_distributors)
+            ? v.voucher_distributors[0]
+            : v.voucher_distributors;
+          const distObj = Array.isArray(v.voucher_distributions)
+            ? v.voucher_distributions[0]
+            : v.voucher_distributions;
+
+          const distributorName = distributorObj?.distributor_name || 'Voucher Customer';
+          const salesExecName = distObj?.sales_executive_id ? execNameMap[distObj.sales_executive_id] || '' : '';
+          voucherLookup[String(v.code).trim().toUpperCase()] = { distributorName, salesExecName };
+        });
+      }
+
+      // Helper to resolve Party Name + small Sales Exec subtitle
+      const resolveParty = (voucherCode?: string | null, voucherDiscount?: number | null) => {
+        const cleanCode = voucherCode?.trim().toUpperCase();
+        const isVoucherCustomer = Boolean(cleanCode) || Number(voucherDiscount || 0) > 0;
+        if (!isVoucherCustomer) {
+          return { party: 'Walking Customer', partySub: '' };
+        }
+        const match = cleanCode ? voucherLookup[cleanCode] : null;
+        return {
+          party: match?.distributorName || 'Voucher Customer',
+          partySub: match?.salesExecName || '',
+        };
+      };
+
+      const normalizeMode = (raw?: string | null) => {
+        const upper = (raw || 'CASH').toUpperCase();
+        if (upper === 'GPAY' || upper.includes('UPI')) return 'UPI';
+        if (upper.includes('CARD')) return 'CARD';
+        if (upper.includes('BANK')) return 'BANK';
+        return 'CASH';
+      };
 
       let parsedTx: any[] = [];
       let calcSummary: Record<string, number> = { CASH: 0, CARD: 0, UPI: 0, ADV: 0, HP: 0 };
 
-      // Parse Invoices (Handle Pre-paid Deductions & Split Payments)
-      invData?.forEach(inv => {
-        const partyName = (inv.customers as any)?.full_name || 'Walk-in';
-        
+      // Parse Invoices (Today's payments -> CASH/UPI/CARD; Settled Advance -> ADV)
+      invData?.forEach((inv: any) => {
+        const { party, partySub } = resolveParty(inv.voucher_code, inv.voucher_discount);
+
         if (inv.split_payments && Object.keys(inv.split_payments).length > 0) {
           Object.entries(inv.split_payments).forEach(([mode, amt]) => {
             const numAmt = Number(amt);
-            // Only capture actual physical/digital payments made today
             if (numAmt > 0 && ['cash', 'card', 'upi', 'bank'].includes(mode.toLowerCase())) {
-              const upperMode = mode.toUpperCase();
-              const finalMode = upperMode === 'GPAY' ? 'UPI' : upperMode;
-              parsedTx.push({ bno: inv.invoice_number, party: partyName, amount: numAmt, payment: finalMode, tag: "SALE", clt: "SI" });
+              const finalMode = normalizeMode(mode);
+              parsedTx.push({ bno: inv.invoice_number, party, partySub, amount: numAmt, payment: finalMode, tag: "SALE", clt: "SI" });
               calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
             }
           });
         } else {
-          // Net Amount collected TODAY (Subtracts existing advances/wallets from the final total)
-          const netCollectedToday = Math.max(0, Number(inv.final_total) - Number(inv.advance_adjusted || 0) - Number(inv.kitty_payment || 0) - Number(inv.wallet_payment || 0));
-          
+          const netCollectedToday = Math.max(
+            0,
+            Number(inv.final_total) -
+              Number(inv.advance_adjusted || 0) -
+              Number(inv.kitty_payment || 0) -
+              Number(inv.wallet_payment || 0)
+          );
+
           if (netCollectedToday > 0) {
-            const upperMode = (inv.payment_mode || 'CASH').toUpperCase();
-            const finalMode = upperMode === 'GPAY' ? 'UPI' : upperMode;
-            parsedTx.push({ bno: inv.invoice_number, party: partyName, amount: netCollectedToday, payment: finalMode, tag: "SALE", clt: "SI" });
+            const finalMode = normalizeMode(inv.payment_mode);
+            parsedTx.push({ bno: inv.invoice_number, party, partySub, amount: netCollectedToday, payment: finalMode, tag: "SALE", clt: "SI" });
             calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
           }
         }
+
+        // ✨ Pop up settled advance under ADV when the Tax Invoice is fulfilled
+        const advAdjusted = Number(inv.advance_adjusted || 0);
+        if (advAdjusted > 0) {
+          parsedTx.push({
+            bno: inv.invoice_number,
+            party,
+            partySub,
+            amount: advAdjusted,
+            payment: 'ADV',
+            tag: "ADV",
+            clt: "SI",
+          });
+          calcSummary['ADV'] = (calcSummary['ADV'] || 0) + advAdjusted;
+        }
       });
 
-      // Parse Custom Order Advances (ADV)
-      ordData?.forEach((ord: any) => {
-        const numAmt = Number(ord.advance_paid);
-        const partyName = (ord.customers as any)?.full_name || 'Walk-in';
-        
-        parsedTx.push({ 
-          bno: ord.order_number, 
-          party: partyName, 
-          amount: numAmt, 
-          payment: 'CASH', // Defaulting to Cash for drawer balance (since schema lacks payment mode here)
-          tag: "ADV", 
-          clt: "ORD" 
-        });
+      // ✨ Parse Custom Order Advances into normal payment buckets (CASH / UPI / CARD), NOT ADV
+     // ✨ Parse Custom Order Payments (Initial & Additional Advances collected TODAY) into CASH / UPI / CARD
+     ordPayData?.forEach((p: any) => {
+      const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
+      if (!ord) return;
 
-        calcSummary['ADV'] = (calcSummary['ADV'] || 0) + numAmt; 
+      const numAmt = Number(p.amount) || 0;
+      if (numAmt <= 0) return;
+
+      const { party, partySub } = resolveParty(ord.voucher_code, ord.voucher_amount);
+      const finalMode = normalizeMode(p.payment_mode);
+
+      parsedTx.push({
+        bno: ord.order_number,
+        party,
+        partySub,
+        amount: numAmt,
+        payment: finalMode,
+        tag: "ORD",
+        clt: "ORD",
       });
-
+      calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
+    });
       // Parse Kitty Installments (HP)
       kittyData?.forEach((kit: any) => {
         const numAmt = Number(kit.amount_paid);
-        const partyName = (kit.kitty_plans?.customers as any)?.full_name || 'Member';
-        const upperMode = (kit.payment_mode || 'CASH').toUpperCase();
-        const finalMode = upperMode === 'GPAY' ? 'UPI' : upperMode;
-        
-        parsedTx.push({ 
-          bno: 'KITTY', 
-          party: partyName, 
-          amount: numAmt, 
-          payment: finalMode, 
-          tag: "HP", 
-          clt: "KIT" 
+        const partyName = (kit.kitty_plans?.customers as any)?.full_name || 'Walking Customer';
+        const finalMode = normalizeMode(kit.payment_mode);
+
+        parsedTx.push({
+          bno: 'KITTY',
+          party: partyName,
+          partySub: '',
+          amount: numAmt,
+          payment: finalMode,
+          tag: "HP",
+          clt: "KIT",
         });
 
-        calcSummary['HP'] = (calcSummary['HP'] || 0) + numAmt; 
+        calcSummary['HP'] = (calcSummary['HP'] || 0) + numAmt;
       });
 
       // Pad the table with minimal empty rows to keep the sheet compact
       const minRows = Math.max(3, parsedTx.length + 2);
       if (parsedTx.length < minRows) {
-        parsedTx = [...parsedTx, ...Array(minRows - parsedTx.length).fill({ bno: "", party: "", amount: "", payment: "", tag: "", clt: "" })];
+        parsedTx = [
+          ...parsedTx,
+          ...Array(minRows - parsedTx.length).fill({ bno: "", party: "", partySub: "", amount: "", payment: "", tag: "", clt: "" }),
+        ];
       }
 
       setTransactions(parsedTx);
       setSummary(calcSummary);
 
-      // 3. Fetch Manual Cashbook Entries
-      const { data: cbData } = await supabase.from('daily_cashbooks')
+      // 5. Fetch Manual Cashbook Entries
+      const { data: cbData } = await supabase
+        .from('daily_cashbooks')
         .select('*')
         .eq('warehouse_id', selectedLocation)
         .eq('record_date', date)
@@ -223,20 +359,20 @@ export default function DailyCashbook() {
         setCashInOut(Array(2).fill({ particulars: "", amount: "" }));
         setExpenses(Array(2).fill({ particulars: "", amount: "" }));
         setDenominations({ "500": "", "200": "", "100": "", "50": "", "20": "", "10": "", "5": "", "2": "", "1": "" });
-        
-        // Auto-fetch yesterday's closing balance
+
         const prevDate = new Date(date);
         prevDate.setDate(prevDate.getDate() - 1);
-        const { data: prevCb } = await supabase.from('daily_cashbooks')
+        const { data: prevCb } = await supabase
+          .from('daily_cashbooks')
           .select('closing_balance')
           .eq('warehouse_id', selectedLocation)
           .eq('record_date', format(prevDate, "yyyy-MM-dd"))
           .maybeSingle();
-        
+
         if (prevCb && prevCb.closing_balance != null) {
-           setYesterdayCash(prevCb.closing_balance.toString());
+          setYesterdayCash(prevCb.closing_balance.toString());
         } else {
-           setYesterdayCash(""); // Allows manual entry if no record exists
+          setYesterdayCash("");
         }
       }
     } catch (error) {
@@ -249,8 +385,8 @@ export default function DailyCashbook() {
   // --- Dynamic Row Addition Handlers ---
   const addCashInOutRow = () => setCashInOut([...cashInOut, { particulars: "", amount: "" }]);
   const addExpenseRow = () => setExpenses([...expenses, { particulars: "", amount: "" }]);
-  const addTransactionRow = () => setTransactions([...transactions, { bno: "", party: "", amount: "", payment: "", tag: "", clt: "" }]);
-
+  const addTransactionRow = () =>
+    setTransactions([...transactions, { bno: "", party: "", partySub: "", amount: "", payment: "", tag: "", clt: "" }]);
   // --- Calculations ---
   const autoCashTxs = transactions.filter(t => t.payment === 'CASH' && t.bno);
   const totalAutoCash = autoCashTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
@@ -488,7 +624,7 @@ export default function DailyCashbook() {
           
           {/* TRANSACTIONS TABLE */}
           <div className="flex-[3] flex flex-col border-r-2 border-black">
-            <div className="flex font-bold bg-[#ffff00] border-b-2 border-black">
+          <div className="flex font-bold bg-[#ffff00] border-b-2 border-black">
               <div className="w-24 p-1 text-center border-r border-black">B.NO</div>
               <div className="flex-[2] p-1 text-center border-r border-black">PARTY NAME</div>
               <div className="w-24 p-1 text-center border-r border-black">AMOUNT</div>
@@ -498,21 +634,42 @@ export default function DailyCashbook() {
             </div>
             
             {transactions.map((row, i) => (
-              <div key={i} className="flex border-b border-slate-300 bg-[#fff2cc]/20 min-h-[24px]">
-                <div className="w-24 border-r border-black pl-1">
-                  <SheetInput readOnly value={row.bno} className="font-bold text-blue-900" />
-                </div>
-                <div className="flex-[2] border-r border-black pl-1">
-                  <SheetInput readOnly value={row.party} className="font-bold text-blue-900" />
-                </div>
-                <div className="w-24 border-r border-black pr-1">
-                  <SheetInput readOnly type="number" align="right" value={row.amount || ""} className="font-bold text-blue-900" />
-                </div>
-                <div className="flex-[1.5] border-r border-black"><SheetInput readOnly align="center" value={row.payment} /></div>
-                <div className="w-20 border-r border-black"><SheetInput align="center" value={row.tag} onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "tag", e.target.value)} /></div>
-                <div className="w-16"><SheetInput readOnly align="center" value={row.clt} /></div>
-              </div>
-            ))}
+  <div key={i} className="flex border-b border-slate-300 bg-[#fff2cc]/20 min-h-[24px]">
+    <div className="w-24 border-r border-black pl-1">
+      <SheetInput readOnly value={row.bno} className="font-bold text-blue-900" />
+    </div>
+    <div className="flex-[2] border-r border-black px-1.5 py-0.5 flex flex-col justify-center">
+      {row.bno ? (
+        <>
+          <span className="font-bold text-blue-900 leading-tight">{row.party}</span>
+          {row.partySub && (
+            <span className="text-[9px] font-medium text-slate-500 leading-tight">
+              Exec: {row.partySub}
+            </span>
+          )}
+        </>
+      ) : (
+        <SheetInput
+          value={row.party}
+          onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "party", e.target.value)}
+          className="font-bold text-blue-900"
+        />
+      )}
+    </div>
+    <div className="w-24 border-r border-black pr-1">
+      <SheetInput readOnly type="number" align="right" value={row.amount || ""} className="font-bold text-blue-900" />
+    </div>
+    <div className="flex-[1.5] border-r border-black">
+      <SheetInput readOnly align="center" value={row.payment} />
+    </div>
+    <div className="w-20 border-r border-black">
+      <SheetInput align="center" value={row.tag} onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "tag", e.target.value)} />
+    </div>
+    <div className="w-16">
+      <SheetInput readOnly align="center" value={row.clt} />
+    </div>
+  </div>
+))}
             
             {/* + ADD ROW Button */}
             <button onClick={addTransactionRow} className="flex w-full justify-center items-center py-1.5 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b-2 border-black transition-colors cursor-pointer">

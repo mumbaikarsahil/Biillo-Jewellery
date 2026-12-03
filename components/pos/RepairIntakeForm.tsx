@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useState } from 'react'
-import { Camera, Scale, Sparkles, AlertCircle, Calendar, IndianRupee, FileText, Loader2, X, Search, Wrench, Store, CheckCircle2 } from 'lucide-react'
+import { Camera, Scale, Sparkles, Gem, AlertCircle, Calendar, IndianRupee, FileText, Loader2, X, Search, Wrench, Store, CheckCircle2 } from 'lucide-react'
 import { supabase } from '@/lib/supabaseClient'
 import { toast } from 'sonner'
 import { Input } from '@/components/ui/input'
@@ -11,6 +11,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
+
+const DIAMOND_SHAPES = ['Round', 'Princess', 'Oval', 'Marquise', 'Emerald', 'Pear', 'Cushion', 'Radiant', 'Heart', 'Asscher']
+const DIAMOND_COLORS = ['D', 'E', 'F', 'G', 'H', 'I', 'J', 'EF', 'FG', 'GH', 'HI', 'IJ', 'Fancy']
+const DIAMOND_CLARITIES = ['FL', 'IF', 'VVS1', 'VVS2', 'VVS', 'VS1', 'VS2', 'VS', 'SI1', 'SI2', 'SI', 'I1', 'I2', 'I3']
 
 interface RepairIntakeProps {
   details: any;
@@ -157,6 +161,79 @@ export function RepairIntakeForm({ details, setDetails, currentLocationId, onAdd
                     </SelectContent>
                   </Select>
                 </div>
+              </div>
+
+              {/* DIAMOND WEIGHT & PROPERTIES */}
+              <div className="space-y-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-bold text-blue-700 uppercase flex items-center gap-1.5 tracking-wide">
+                    <Gem className="h-3.5 w-3.5" /> Diamond Weight (cts)
+                  </Label>
+                  <Input
+                    name="diamondWeight"
+                    type="number"
+                    step="0.001"
+                    value={details?.diamondWeight || ''}
+                    onChange={handleInputChange}
+                    placeholder="0.000"
+                    className="h-9 text-sm rounded-lg border-blue-200 bg-white focus-visible:ring-[#E3008C]"
+                  />
+                </div>
+
+                {parseFloat(details?.diamondWeight || '0') > 0 && (
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200 animate-in fade-in slide-in-from-top-1">
+                    <div className="space-y-1">
+                      <Label className="text-[10px] font-bold text-slate-500 uppercase">Clarity</Label>
+                      <Select
+                        value={details?.diamondClarity || ''}
+                        onValueChange={(val) => setDetails({ ...details, diamondClarity: val })}
+                      >
+                        <SelectTrigger className="h-8 text-xs bg-white border-slate-300">
+                          <SelectValue placeholder="Select" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {DIAMOND_CLARITIES.map((c) => (
+                            <SelectItem key={c} value={c} className="text-xs">{c}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label className="text-[10px] font-bold text-slate-500 uppercase">Color</Label>
+                      <Select
+                        value={details?.diamondColor || ''}
+                        onValueChange={(val) => setDetails({ ...details, diamondColor: val })}
+                      >
+                        <SelectTrigger className="h-8 text-xs bg-white border-slate-300">
+                          <SelectValue placeholder="Select" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {DIAMOND_COLORS.map((c) => (
+                            <SelectItem key={c} value={c} className="text-xs">{c}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label className="text-[10px] font-bold text-slate-500 uppercase">Shape</Label>
+                      <Select
+                        value={details?.diamondShape || ''}
+                        onValueChange={(val) => setDetails({ ...details, diamondShape: val })}
+                      >
+                        <SelectTrigger className="h-8 text-xs bg-white border-slate-300">
+                          <SelectValue placeholder="Select" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {DIAMOND_SHAPES.map((s) => (
+                            <SelectItem key={s} value={s} className="text-xs">{s}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1.5">
