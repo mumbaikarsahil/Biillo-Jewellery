@@ -540,12 +540,43 @@ export default function InventoryPage() {
     if (!appUser) return;
     const fetchCounts = async () => {
       try {
-        const getQ = (t: string) => buildServerQuery(supabase.from('inventory_items').select('*', { count: 'exact', head: true }), t);
-        
-        let repQ = supabase.from('repair_tickets').select('*', { count: 'exact', head: true }).eq('company_id', appUser.company_id);
-        repQ = repQ.neq('status', 'delivered');
-        if (selectedLocation !== 'ALL') repQ = repQ.eq('origin_warehouse_id', selectedLocation);
-        if (debouncedSearch) repQ = repQ.or(`ticket_number.ilike.%${debouncedSearch}%,item_description.ilike.%${debouncedSearch}%`);
+        const getQ = (t: string) =>
+          buildServerQuery(supabase.from('inventory_items').select('*', { count: 'exact', head: true }), t);
+
+        // 1. Exchange Ledger Count
+        let exQ = supabase
+          .from('exchange_ledger')
+          .select('*', { count: 'exact', head: true })
+          .eq('company_id', appUser.company_id);
+        if (selectedLocation !== 'ALL') exQ = exQ.eq('warehouse_id', selectedLocation);
+        if (debouncedSearch) exQ = exQ.or(`barcode.ilike.%${debouncedSearch}%,notes.ilike.%${debouncedSearch}%`);
+
+        // 2. Buybacks Count
+        let bbQ = supabase
+          .from('buybacks')
+          .select('*', { count: 'exact', head: true })
+          .eq('company_id', appUser.company_id);
+        if (selectedLocation !== 'ALL') bbQ = bbQ.eq('warehouse_id', selectedLocation);
+        if (debouncedSearch) {
+          bbQ = bbQ.or(
+            `reference_invoice_number.ilike.%${debouncedSearch}%,item_category.ilike.%${debouncedSearch}%,notes.ilike.%${debouncedSearch}%`
+          );
+        }
+
+        // 3. Repair Tickets Count (checks both current & origin warehouse)
+        let repQ = supabase
+          .from('repair_tickets')
+          .select('*', { count: 'exact', head: true })
+          .eq('company_id', appUser.company_id)
+          .neq('status', 'delivered');
+        if (selectedLocation !== 'ALL') {
+          repQ = repQ.or(`current_warehouse_id.eq.${selectedLocation},origin_warehouse_id.eq.${selectedLocation}`);
+        }
+        if (debouncedSearch) {
+          repQ = repQ.or(
+            `ticket_number.ilike.%${debouncedSearch}%,item_description.ilike.%${debouncedSearch}%,defect_notes.ilike.%${debouncedSearch}%`
+          );
+        }
 
         let giftQ = supabase.from('gifting_inventory').select('*', { count: 'exact', head: true }).eq('company_id', appUser.company_id);
         if (selectedLocation !== 'ALL') giftQ = giftQ.eq('warehouse_id', selectedLocation);
@@ -554,7 +585,7 @@ export default function InventoryPage() {
         if (selectedLocation !== 'ALL') packQ = packQ.eq('warehouse_id', selectedLocation);
 
         const [a, e, b, s, r, o, g, p, sp] = await Promise.all([
-          getQ('active'), getQ('exchange'), getQ('buyback'), getQ('sold'), repQ, getQ('others'), giftQ, packQ, getQ('sp_items')
+          getQ('active'), exQ, bbQ, getQ('sold'), repQ, getQ('others'), giftQ, packQ, getQ('sp_items')
         ]);
 
         setCounts({
@@ -572,8 +603,9 @@ export default function InventoryPage() {
         console.warn("Count Fetch Error:", e);
       }
     }
-    fetchCounts()
-  }, [appUser, selectedLocation, debouncedSearch, filterCategory, filterPurity, filterStatus, filterClarity, debouncedPriceRange, maxCatalogPrice, isPriceFilterActive, filterSolitaire, filterDiaWt, filterOrderItem])
+    fetchCounts();
+  }, [appUser, selectedLocation, debouncedSearch, filterCategory, filterPurity, filterStatus, filterClarity, debouncedPriceRange, maxCatalogPrice, isPriceFilterActive, filterSolitaire, filterDiaWt, filterOrderItem]);
+
 
   const fetchPage = async (pageToLoad: number) => {
     if (!appUser || !selectedLocation) return;
@@ -616,43 +648,323 @@ export default function InventoryPage() {
         return; 
       }
 
-      if (activeTab === 'repair') {
-        let repQuery = supabase.from('repair_tickets').select(`*, origin:warehouses!repair_tickets_origin_warehouse_id_fkey(name)`).eq('company_id', appUser.company_id);
-        if (selectedLocation !== 'ALL') repQuery = repQuery.eq('origin_warehouse_id', selectedLocation);
-        if (debouncedSearch) repQuery = repQuery.or(`ticket_number.ilike.%${debouncedSearch}%,item_description.ilike.%${debouncedSearch}%`);
-        
-        repQuery = repQuery.neq('status', 'delivered').order('created_at', { ascending: false }).range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
-        
+      if (activeTab === 'exchange') {
+        let exQuery = supabase
+          .from('exchange_ledger')
+          .select(`
+            *,
+            inventory_items (
+              id, barcode, sku_reference, item_category, item_size, metal_type, purity_karat, purity_percent,
+              gross_weight_g, net_weight_g, total_stone_weight_cts, total_stone_pieces,
+              solitaire_weight_cts, solitaire_pieces, melee_weight_cts, melee_pieces,
+              diamond_shape, diamond_color, diamond_clarity, huid_code, hsn_code, image_url,
+              warehouse_id, status, audit_history, updated_at, last_status_change_at
+            )
+          `)
+          .eq('company_id', appUser.company_id);
+
+        if (selectedLocation !== 'ALL') exQuery = exQuery.eq('warehouse_id', selectedLocation);
+        if (debouncedSearch) exQuery = exQuery.or(`barcode.ilike.%${debouncedSearch}%,notes.ilike.%${debouncedSearch}%`);
+
+        exQuery = exQuery
+          .order('created_at', { ascending: false })
+          .range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
+
+        const { data, error } = await exQuery;
+        if (error) throw new Error(error.message);
+
+        combined = (data || []).map((ex: any) => {
+          const inv = Array.isArray(ex.inventory_items) ? ex.inventory_items[0] : ex.inventory_items;
+          return {
+            id: inv?.id || ex.id,
+            _rowKey: `ex-${ex.id}`,
+            _type: 'inventory' as const,
+            barcode: ex.barcode || inv?.barcode || `EX-${ex.id.slice(0, 6).toUpperCase()}`,
+            sku_reference: inv?.sku_reference || 'EXCHANGE',
+            item_category: inv?.item_category || 'Exchanged Item',
+            item_size: inv?.item_size || 'N/A',
+            metal_type: inv?.metal_type || 'Gold',
+            purity_karat: inv?.purity_karat || '22K',
+            purity_percent: Number(inv?.purity_percent || 91.6),
+            gross_weight_g: Number(inv?.gross_weight_g || 0),
+            net_weight_g: Number(inv?.net_weight_g || 0),
+            total_stone_weight_cts: Number(inv?.total_stone_weight_cts || 0),
+            total_stone_pieces: Number(inv?.total_stone_pieces || 0),
+            solitaire_weight_cts: Number(inv?.solitaire_weight_cts || 0),
+            solitaire_pieces: Number(inv?.solitaire_pieces || 0),
+            melee_weight_cts: Number(inv?.melee_weight_cts || 0),
+            melee_pieces: Number(inv?.melee_pieces || 0),
+            color_stone_weight_cts: 0,
+            color_stone_pieces: 0,
+            mrp: Number(ex.exchange_value || 0),
+            status: inv?.status || 'in_vault',
+            warehouse_id: inv?.warehouse_id || ex.warehouse_id,
+            is_exchanged: true,
+            is_custom_order: false,
+            is_repair_ticket: false,
+            is_sp_item: false,
+            custom_order_id: null,
+            karigars: null,
+            created_from_job_bag: null,
+            huid_code: inv?.huid_code || null,
+            hsn_code: inv?.hsn_code || null,
+            image_url: inv?.image_url || null,
+            remarks: ex.notes || null,
+            audit_history: inv?.audit_history || null,
+            metal_color: null,
+            diamond_shape: inv?.diamond_shape || null,
+            diamond_color: inv?.diamond_color || null,
+            diamond_clarity: inv?.diamond_clarity || null,
+            cost_price: null,
+            cost_metal: 0,
+            cost_stone: 0,
+            cost_making: 0,
+            cost_total: 0,
+            wastage_weight_g: 0,
+            label_1: null,
+            label_2: null,
+            created_at: ex.created_at,
+            updated_at: inv?.updated_at || ex.created_at,
+            last_status_change_at: inv?.last_status_change_at || ex.created_at,
+          };
+        });
+      } else if (activeTab === 'buyback') {
+        let bbQuery = supabase
+          .from('buybacks')
+          .select(`
+            *,
+            buyback_items (
+              id, barcode, inventory_item_id,
+              inventory_items (
+                id, barcode, sku_reference, item_category, item_size, metal_type, purity_karat, purity_percent,
+                gross_weight_g, net_weight_g, total_stone_weight_cts, total_stone_pieces,
+                diamond_shape, diamond_color, diamond_clarity, huid_code, hsn_code, image_url,
+                warehouse_id, status, audit_history, updated_at, last_status_change_at
+              )
+            )
+          `)
+          .eq('company_id', appUser.company_id);
+
+        if (selectedLocation !== 'ALL') bbQuery = bbQuery.eq('warehouse_id', selectedLocation);
+        if (debouncedSearch) {
+          bbQuery = bbQuery.or(
+            `reference_invoice_number.ilike.%${debouncedSearch}%,item_category.ilike.%${debouncedSearch}%,notes.ilike.%${debouncedSearch}%`
+          );
+        }
+
+        bbQuery = bbQuery
+          .order('created_at', { ascending: false })
+          .range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
+
+        const { data, error } = await bbQuery;
+        if (error) throw new Error(error.message);
+
+        combined = (data || []).flatMap((bb: any) => {
+          const linked = Array.isArray(bb.buyback_items) ? bb.buyback_items : [];
+          if (linked.length > 0) {
+            return linked.map((bi: any) => {
+              const inv = Array.isArray(bi.inventory_items) ? bi.inventory_items[0] : bi.inventory_items;
+              return {
+                id: inv?.id || bi.id,
+                _rowKey: `bb-item-${bi.id}`,
+                _type: 'inventory' as const,
+                barcode: bi.barcode || inv?.barcode || bb.reference_invoice_number || `BB-${bb.id.slice(0, 6).toUpperCase()}`,
+                sku_reference: inv?.sku_reference || (bb.reference_invoice_number ? `INV: ${bb.reference_invoice_number}` : 'BUYBACK'),
+                item_category: inv?.item_category || bb.item_category || 'Old Gold (Buyback)',
+                item_size: inv?.item_size || 'N/A',
+                metal_type: inv?.metal_type || bb.metal_type || 'Gold',
+                purity_karat: inv?.purity_karat || bb.purity_karat || '22K',
+                purity_percent: Number(inv?.purity_percent || bb.purity_percent || 91.6),
+                gross_weight_g: Number(inv?.gross_weight_g ?? bb.gross_weight_g ?? 0),
+                net_weight_g: Number(inv?.net_weight_g ?? bb.net_weight_g ?? 0),
+                total_stone_weight_cts: Number(inv?.total_stone_weight_cts ?? bb.total_stone_weight_cts ?? 0),
+                total_stone_pieces: Number(inv?.total_stone_pieces || 0),
+                solitaire_weight_cts: 0,
+                solitaire_pieces: 0,
+                melee_weight_cts: 0,
+                melee_pieces: 0,
+                color_stone_weight_cts: 0,
+                color_stone_pieces: 0,
+                mrp: Number(bb.net_refund || bb.gross_value || 0),
+                status: inv?.status || bb.status || 'received',
+                warehouse_id: inv?.warehouse_id || bb.warehouse_id,
+                is_exchanged: false,
+                is_custom_order: false,
+                is_repair_ticket: false,
+                is_sp_item: false,
+                custom_order_id: null,
+                karigars: null,
+                created_from_job_bag: null,
+                huid_code: inv?.huid_code || null,
+                hsn_code: inv?.hsn_code || null,
+                image_url: inv?.image_url || null,
+                remarks: bb.notes || null,
+                audit_history: inv?.audit_history || null,
+                metal_color: null,
+                diamond_shape: inv?.diamond_shape || bb.diamond_shape || null,
+                diamond_color: inv?.diamond_color || bb.diamond_color || null,
+                diamond_clarity: inv?.diamond_clarity || bb.diamond_clarity || null,
+                cost_price: null,
+                cost_metal: 0,
+                cost_stone: 0,
+                cost_making: 0,
+                cost_total: 0,
+                wastage_weight_g: 0,
+                label_1: null,
+                label_2: null,
+                created_at: bb.created_at,
+                updated_at: inv?.updated_at || bb.created_at,
+                last_status_change_at: inv?.last_status_change_at || bb.created_at,
+              };
+            });
+          }
+
+          return [{
+            id: bb.id,
+            _rowKey: `bb-${bb.id}`,
+            _type: 'inventory' as const,
+            barcode: bb.reference_invoice_number || `BB-${bb.id.slice(0, 6).toUpperCase()}`,
+            sku_reference: bb.is_external_item ? 'EXTERNAL BUYBACK' : 'BUYBACK',
+            item_category: bb.item_category || 'Old Gold',
+            item_size: 'N/A',
+            metal_type: bb.metal_type || 'Gold',
+            purity_karat: bb.purity_karat || '22K',
+            purity_percent: Number(bb.purity_percent || 91.6),
+            gross_weight_g: Number(bb.gross_weight_g || 0),
+            net_weight_g: Number(bb.net_weight_g || 0),
+            total_stone_weight_cts: Number(bb.total_stone_weight_cts || 0),
+            total_stone_pieces: 0,
+            solitaire_weight_cts: 0,
+            solitaire_pieces: 0,
+            melee_weight_cts: 0,
+            melee_pieces: 0,
+            color_stone_weight_cts: 0,
+            color_stone_pieces: 0,
+            mrp: Number(bb.net_refund || bb.gross_value || 0),
+            status: bb.status || 'received',
+            warehouse_id: bb.warehouse_id,
+            is_exchanged: false,
+            is_custom_order: false,
+            is_repair_ticket: false,
+            is_sp_item: false,
+            custom_order_id: null,
+            karigars: null,
+            created_from_job_bag: null,
+            huid_code: null,
+            hsn_code: null,
+            image_url: null,
+            remarks: bb.notes || null,
+            audit_history: null,
+            metal_color: null,
+            diamond_shape: bb.diamond_shape || null,
+            diamond_color: bb.diamond_color || null,
+            diamond_clarity: bb.diamond_clarity || null,
+            cost_price: null,
+            cost_metal: 0,
+            cost_stone: 0,
+            cost_making: 0,
+            cost_total: 0,
+            wastage_weight_g: 0,
+            label_1: null,
+            label_2: null,
+            created_at: bb.created_at,
+            updated_at: bb.created_at,
+            last_status_change_at: bb.created_at,
+          }];
+        });
+      } else if (activeTab === 'repair') {
+        let repQuery = supabase
+          .from('repair_tickets')
+          .select(`*, origin:warehouses!repair_tickets_origin_warehouse_id_fkey(name)`)
+          .eq('company_id', appUser.company_id)
+          .neq('status', 'delivered');
+
+        if (selectedLocation !== 'ALL') {
+          repQuery = repQuery.or(`current_warehouse_id.eq.${selectedLocation},origin_warehouse_id.eq.${selectedLocation}`);
+        }
+        if (debouncedSearch) {
+          repQuery = repQuery.or(
+            `ticket_number.ilike.%${debouncedSearch}%,item_description.ilike.%${debouncedSearch}%,defect_notes.ilike.%${debouncedSearch}%`
+          );
+        }
+
+        repQuery = repQuery
+          .order('created_at', { ascending: false })
+          .range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
+
         const { data, error } = await repQuery;
         if (error) throw new Error(error.message);
 
         if (data) {
-          combined = data.map(rep => ({
-            id: rep.id, _type: 'repair' as const, barcode: rep.ticket_number, sku_reference: 'REPAIR TICKET', item_category: rep.item_description || 'Repair Service',
-            item_size: 'N/A', metal_type: 'Mixed', purity_karat: rep.purity || 'N/A', purity_percent: 0, gross_weight_g: rep.gross_weight_g || 0, 
-            net_weight_g: rep.issued_gold_g || 0, total_stone_weight_cts: rep.issued_diamond_cts || 0, total_stone_pieces: 0, solitaire_weight_cts: 0, solitaire_pieces: 0, melee_weight_cts: 0,
-            melee_pieces: 0, color_stone_weight_cts: 0, color_stone_pieces: 0, mrp: rep.actual_cost || 0, status: rep.status,
-            warehouse_id: rep.status === 'fixed_ready_for_dispatch' && warehouses.find(w => w.name.includes('HQ'))?.id ? warehouses.find(w => w.name.includes('HQ'))?.id || rep.origin_warehouse_id : rep.origin_warehouse_id, 
-            is_exchanged: false, is_custom_order: false, is_repair_ticket: true, is_sp_item: false, custom_order_id: null, origin_name: rep.origin?.name || 'Unknown Branch', 
-            karigars: null, created_from_job_bag: null, huid_code: null, hsn_code: '9987', image_url: rep.condition_photo_url || null, remarks: rep.issue_description || '', metal_color: 'N/A', diamond_shape: rep.stone_shape || null, diamond_color: null,
-            diamond_clarity: null, cost_metal: 0, cost_stone: 0, cost_making: rep.labor_charges || 0, cost_total: rep.actual_cost || 0, wastage_weight_g: 0,
-            cost_price: null, label_1: null, label_2: null,
-            created_at: rep.created_at, updated_at: rep.updated_at, expected_delivery_date: rep.expected_delivery_date, last_status_change_at: rep.updated_at,
-            audit_history: null 
+          combined = data.map((rep: any) => ({
+            id: rep.id,
+            _type: 'repair' as const,
+            barcode: rep.ticket_number,
+            sku_reference: 'REPAIR TICKET',
+            item_category: rep.item_description || 'Repair Service',
+            item_size: 'N/A',
+            metal_type: String(rep.purity || '').toLowerCase().includes('925') ? 'Silver' : 'Gold',
+            purity_karat: rep.purity || 'N/A',
+            purity_percent: 0,
+            gross_weight_g: Number(rep.gross_weight_g || 0),
+            net_weight_g: Number(rep.issued_gold_g || 0),
+            total_stone_weight_cts: Number(rep.diamond_weight_cts || rep.issued_diamond_cts || 0),
+            total_stone_pieces: 0,
+            solitaire_weight_cts: 0,
+            solitaire_pieces: 0,
+            melee_weight_cts: 0,
+            melee_pieces: 0,
+            color_stone_weight_cts: 0,
+            color_stone_pieces: 0,
+            mrp: Number(rep.actual_cost || rep.estimated_cost || 0),
+            status: rep.status || 'received_at_store',
+            warehouse_id: rep.current_warehouse_id || rep.origin_warehouse_id,
+            is_exchanged: false,
+            is_custom_order: false,
+            is_repair_ticket: true,
+            is_sp_item: false,
+            custom_order_id: null,
+            origin_name: rep.origin?.name || 'Unknown Branch',
+            karigars: null,
+            created_from_job_bag: null,
+            huid_code: null,
+            hsn_code: '9987',
+            image_url: rep.condition_photo_url || null,
+            remarks: rep.defect_notes || '',
+            metal_color: 'N/A',
+            diamond_shape: rep.diamond_shape || null,
+            diamond_color: rep.diamond_color || null,
+            diamond_clarity: rep.diamond_clarity || null,
+            cost_metal: 0,
+            cost_stone: 0,
+            cost_making: Number(rep.labor_charges || 0),
+            cost_total: Number(rep.actual_cost || rep.estimated_cost || 0),
+            wastage_weight_g: 0,
+            cost_price: null,
+            label_1: null,
+            label_2: null,
+            created_at: rep.created_at,
+            updated_at: rep.updated_at || rep.created_at,
+            expected_delivery_date: rep.expected_delivery_date,
+            last_status_change_at: rep.updated_at || rep.created_at,
+            audit_history: null,
           }));
         }
       } else {
-        let invQuery = supabase.from('inventory_items')
+        let invQuery = supabase
+          .from('inventory_items')
           .select(`*, custom_orders (id, order_number, origin:origin_warehouse_id(name)), karigars:karigar_id (full_name, karigar_code), created_from_job_bag:job_bags (karigar_id, karigars:karigar_id (full_name, karigar_code))`);
-        
+
         invQuery = buildServerQuery(invQuery, activeTab);
-        invQuery = invQuery.order('created_at', { ascending: false }).range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
+        invQuery = invQuery
+          .order('created_at', { ascending: false })
+          .range(pageToLoad * pageSize, (pageToLoad + 1) * pageSize - 1);
 
         const { data, error } = await invQuery;
         if (error) throw new Error(error.message);
-        
+
         if (data) {
-          combined = data.map(item => ({ ...item, _type: 'inventory' as const, is_repair_ticket: false }));
+          combined = data.map((item) => ({ ...item, _type: 'inventory' as const, is_repair_ticket: false }));
         }
       }
 
@@ -3169,7 +3481,7 @@ function InventoryTable({ data, warehouses, isSoldTab, selectedIds, setSelectedI
               const karigar = item.karigars || item.created_from_job_bag?.karigars;
               
               return (
-                <TableRow key={item.id} className={cn("transition-colors border-b border-slate-100 last:border-0 hover:bg-slate-50/80", selectedIds.includes(item.id) && "bg-indigo-50/30")}>
+                <TableRow key={item._rowKey || item.id} className={cn("transition-colors border-b border-slate-100 last:border-0 hover:bg-slate-50/80", selectedIds.includes(item.id) && "bg-indigo-50/30")}>
                   {!isSoldTab && (
                     <TableCell className="px-4 py-3">
                       <Checkbox 
@@ -3332,7 +3644,7 @@ function InventoryTable({ data, warehouses, isSoldTab, selectedIds, setSelectedI
            const karigar = item.karigars || item.created_from_job_bag?.karigars;
            
            return (
-            <div key={item.id} className={cn("bg-white border rounded-xl p-4 shadow-sm flex flex-col gap-3", selectedIds.includes(item.id) ? "border-indigo-300 ring-1 ring-indigo-100" : "border-slate-200")}>
+            <div key={item._rowKey || item.id} className={cn("bg-white border rounded-xl p-4 shadow-sm flex flex-col gap-3", selectedIds.includes(item.id) ? "border-indigo-300 ring-1 ring-indigo-100" : "border-slate-200")}>
               <div className="flex justify-between items-start">
                  <div className="flex items-start gap-3">
                    {!isSoldTab && (
