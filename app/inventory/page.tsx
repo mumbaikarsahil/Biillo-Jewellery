@@ -9,6 +9,7 @@ import html2canvas from "html2canvas"
 import QRCode from "react-qr-code"
 import { Badge } from "@/components/ui/badge"
 
+
 import { 
   Search, Printer, Edit2, Check, X, Store, Truck, 
   RefreshCw, Database, Package, Calculator, Gem, Hammer, 
@@ -217,6 +218,7 @@ export default function InventoryPage() {
 
   const [counts, setCounts] = useState({ active: 0, exchange: 0, buyback: 0, repair: 0, others: 0, sold: 0, gifting: 0, packaging: 0, sp_items: 0 })
   const [isFetchingGlobal, setIsFetchingGlobal] = useState(false)
+  const [isExportingCsv, setIsExportingCsv] = useState(false)
 
   // Gifting Inventory State
   const [giftingItems, setGiftingItems] = useState<any[]>([])
@@ -933,7 +935,7 @@ export default function InventoryPage() {
            if (!data || data.length < limit) hasMoreLoop = false; else start += limit;
         } else {
            let globalQuery = supabase.from('inventory_items')
-             .select('id, barcode, sku_reference, item_category, metal_type, purity_karat, purity_percent, gross_weight_g, net_weight_g, total_stone_weight_cts, mrp, status, warehouse_id, is_exchanged, is_sp_item, diamond_shape, diamond_color, diamond_clarity, audit_history')
+             .select('id, barcode, sku_reference, item_category, item_size, metal_type, purity_karat, purity_percent, gross_weight_g, net_weight_g, total_stone_weight_cts, solitaire_weight_cts, melee_weight_cts, mrp, status, warehouse_id, is_exchanged, is_sp_item, diamond_shape, diamond_color, diamond_clarity, image_url, audit_history')
            globalQuery = buildServerQuery(globalQuery, activeTab); 
            globalQuery = globalQuery.range(start, start + limit - 1);
            const { data, error } = await globalQuery;
@@ -960,6 +962,260 @@ export default function InventoryPage() {
       setIsFetchingGlobal(false)
     }
   }
+
+  const handleExportCsv = async (exportMode: 'filtered' | 'selected' = 'filtered') => {
+    if (!appUser) return;
+    if (activeTab === 'gifting' || activeTab === 'packaging') {
+      return toast.error("Photo SKU export is only available for jewellery & repair tabs.");
+    }
+
+    setIsExportingCsv(true);
+    const totalExpected =
+      exportMode === 'selected'
+        ? selectedIds.length
+        : counts[activeTab as keyof typeof counts] || 0;
+
+    const toastId = toast.loading(
+      `Preparing export (0 / ${totalExpected.toLocaleString()} items)...`
+    );
+
+    try {
+      let rowsToExport: any[] = [];
+      const selectCols =
+        'id, barcode, sku_reference, item_category, item_size, metal_type, purity_karat, gross_weight_g, net_weight_g, total_stone_weight_cts, solitaire_weight_cts, melee_weight_cts, diamond_shape, diamond_color, diamond_clarity, huid_code, mrp, status, warehouse_id, image_url';
+
+      if (exportMode === 'selected') {
+        if (selectedIds.length === 0) {
+          toast.dismiss(toastId);
+          return toast.error("No items selected to export.");
+        }
+
+        // Fetch selected IDs in chunks of 300 (avoids URL length & 1000-row caps)
+        const idChunkSize = 300;
+        for (let i = 0; i < selectedIds.length; i += idChunkSize) {
+          const idChunk = selectedIds.slice(i, i + idChunkSize);
+
+          if (activeTab === 'repair') {
+            const { data, error } = await supabase
+              .from('repair_tickets')
+              .select('id, ticket_number, item_description, purity, gross_weight_g, issued_gold_g, issued_diamond_cts, actual_cost, status, origin_warehouse_id, condition_photo_url')
+              .in('id', idChunk);
+            if (error) throw error;
+            if (data) {
+              rowsToExport.push(
+                ...data.map((r: any) => ({
+                  barcode: r.ticket_number,
+                  sku_reference: 'REPAIR TICKET',
+                  item_category: r.item_description || 'Repair',
+                  item_size: 'N/A',
+                  metal_type: 'Mixed',
+                  purity_karat: r.purity || '',
+                  gross_weight_g: r.gross_weight_g || 0,
+                  net_weight_g: r.issued_gold_g || 0,
+                  total_stone_weight_cts: r.issued_diamond_cts || 0,
+                  mrp: r.actual_cost || 0,
+                  status: r.status,
+                  warehouse_id: r.origin_warehouse_id,
+                  image_url: r.condition_photo_url || '',
+                }))
+              );
+            }
+          } else {
+            const { data, error } = await supabase
+              .from('inventory_items')
+              .select(selectCols)
+              .in('id', idChunk);
+            if (error) throw error;
+            if (data) rowsToExport.push(...data);
+          }
+
+          toast.loading(
+            `Fetching selected items (${rowsToExport.length.toLocaleString()} / ${selectedIds.length.toLocaleString()})...`,
+            { id: toastId }
+          );
+        }
+      } else {
+        // Part-by-part 1,000-row pagination for all items matching activeTab + current filters
+        let start = 0;
+        const chunkSize = 1000;
+        let hasMoreRows = true;
+
+        while (hasMoreRows) {
+          if (activeTab === 'repair') {
+            let repQ = supabase
+              .from('repair_tickets')
+              .select('id, ticket_number, item_description, purity, gross_weight_g, issued_gold_g, issued_diamond_cts, actual_cost, status, origin_warehouse_id, condition_photo_url')
+              .eq('company_id', appUser.company_id)
+              .neq('status', 'delivered')
+              .order('created_at', { ascending: false })
+              .range(start, start + chunkSize - 1);
+
+            if (selectedLocation !== 'ALL') repQ = repQ.eq('origin_warehouse_id', selectedLocation);
+            if (debouncedSearch) repQ = repQ.or(`ticket_number.ilike.%${debouncedSearch}%,item_description.ilike.%${debouncedSearch}%`);
+
+            const { data, error } = await repQ;
+            if (error) throw error;
+
+            if (data && data.length > 0) {
+              rowsToExport.push(
+                ...data.map((r: any) => ({
+                  barcode: r.ticket_number,
+                  sku_reference: 'REPAIR TICKET',
+                  item_category: r.item_description || 'Repair',
+                  item_size: 'N/A',
+                  metal_type: 'Mixed',
+                  purity_karat: r.purity || '',
+                  gross_weight_g: r.gross_weight_g || 0,
+                  net_weight_g: r.issued_gold_g || 0,
+                  total_stone_weight_cts: r.issued_diamond_cts || 0,
+                  mrp: r.actual_cost || 0,
+                  status: r.status,
+                  warehouse_id: r.origin_warehouse_id,
+                  image_url: r.condition_photo_url || '',
+                }))
+              );
+            }
+            if (!data || data.length < chunkSize) hasMoreRows = false;
+            else start += chunkSize;
+          } else {
+            let q = supabase.from('inventory_items').select(selectCols);
+            q = buildServerQuery(q, activeTab);
+            q = q.order('created_at', { ascending: false }).range(start, start + chunkSize - 1);
+
+            const { data, error } = await q;
+            if (error) throw error;
+
+            if (data && data.length > 0) rowsToExport.push(...data);
+            if (!data || data.length < chunkSize) hasMoreRows = false;
+            else start += chunkSize;
+          }
+
+          toast.loading(
+            `Fetching vault records (${rowsToExport.length.toLocaleString()} / ${totalExpected.toLocaleString()})...`,
+            { id: toastId }
+          );
+        }
+      }
+
+      if (rowsToExport.length === 0) {
+        toast.dismiss(toastId);
+        return toast.error("No records found to export.");
+      }
+
+      toast.loading(`Generating Excel (.xls) with photos for ${rowsToExport.length.toLocaleString()} items...`, {
+        id: toastId,
+      });
+
+      const escapeHtml = (val: any) =>
+        String(val ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+
+      const resolveWarehouse = (wId: string) =>
+        warehouses.find((w: any) => w.id === wId)?.name || 'Unknown Vault';
+
+      const tableRows = rowsToExport
+        .map((item) => {
+          const { aggWt } = getStoneTotals(item);
+          const diaSpecs = [item.diamond_shape, item.diamond_color, item.diamond_clarity]
+            .filter(Boolean)
+            .join(' / ');
+          const photoUrl = item.image_url || '';
+
+          const imgCell = photoUrl
+            ? `<img src="${escapeHtml(photoUrl)}" width="64" height="64" style="object-fit:contain;" />`
+            : 'No Photo';
+
+          return `
+            <tr style="height:74px;">
+              <td style="width:76px;height:74px;text-align:center;vertical-align:middle;">${imgCell}</td>
+              <td style="mso-number-format:'\\@';font-weight:bold;">${escapeHtml(item.barcode)}</td>
+              <td style="mso-number-format:'\\@';">${escapeHtml(item.sku_reference || '')}</td>
+              <td>${escapeHtml(item.item_category || '')}</td>
+              <td>${escapeHtml(item.item_size || '')}</td>
+              <td>${escapeHtml(item.metal_type || '')}</td>
+              <td>${escapeHtml(item.purity_karat || '')}</td>
+              <td style="text-align:right;">${Number(item.gross_weight_g || 0).toFixed(3)}</td>
+              <td style="text-align:right;">${Number(item.net_weight_g || 0).toFixed(3)}</td>
+              <td style="text-align:right;">${Number(aggWt || 0).toFixed(2)}</td>
+              <td>${escapeHtml(diaSpecs)}</td>
+              <td style="mso-number-format:'\\@';">${escapeHtml(item.huid_code || '')}</td>
+              <td style="text-align:right;">${item.mrp ?? ''}</td>
+              <td>${escapeHtml(item.status || '')}</td>
+              <td>${escapeHtml(resolveWarehouse(item.warehouse_id))}</td>
+              <td>${escapeHtml(photoUrl)}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      const excelHtml = `
+        <html xmlns:o="urn:schemas-microsoft-com:office:office"
+              xmlns:x="urn:schemas-microsoft-com:office:excel"
+              xmlns="http://www.w3.org/TR/REC-html40">
+          <head>
+            <meta charset="UTF-8" />
+            <style>
+              table { border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px; }
+              th { background-color: #f1f5f9; font-weight: bold; border: 1px solid #cbd5e1; padding: 6px; text-align: left; }
+              td { border: 1px solid #cbd5e1; padding: 4px 6px; vertical-align: middle; }
+            </style>
+          </head>
+          <body>
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:76px;text-align:center;">Photo</th>
+                  <th>Barcode</th>
+                  <th>SKU Reference</th>
+                  <th>Category</th>
+                  <th>Size</th>
+                  <th>Metal</th>
+                  <th>Purity</th>
+                  <th>Gross Wt (g)</th>
+                  <th>Net Wt (g)</th>
+                  <th>Stone Wt (cts)</th>
+                  <th>Diamond Specs</th>
+                  <th>HUID</th>
+                  <th>MRP (INR)</th>
+                  <th>Status</th>
+                  <th>Location</th>
+                  <th>Photo URL</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tableRows}
+              </tbody>
+            </table>
+          </body>
+        </html>
+      `;
+
+      const blob = new Blob(['\uFEFF' + excelHtml], {
+        type: 'application/vnd.ms-excel;charset=utf-8;',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const dateStamp = new Date().toISOString().split('T')[0];
+      link.href = url;
+      link.download = `SKU_Map_${activeTab}_${exportMode}_${dateStamp}.xls`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      toast.success(`Exported ${rowsToExport.length.toLocaleString()} items to Excel (.xls) with photos!`, {
+        id: toastId,
+      });
+    } catch (err: any) {
+      toast.error(`Export failed: ${err.message}`, { id: toastId });
+    } finally {
+      setIsExportingCsv(false);
+    }
+  };
   
   const toggleArrayItem = (arr: string[], setArr: any, item: string) => {
     if (arr.includes(item)) setArr(arr.filter((i: string) => i !== item));
@@ -1391,6 +1647,25 @@ export default function InventoryPage() {
                 </Link>
                 <div className="w-px h-4 bg-slate-200 mx-1 hidden md:block" />
               </>
+            )}
+
+{activeTab !== 'gifting' && activeTab !== 'packaging' && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isExportingCsv}
+                onClick={() => handleExportCsv('filtered')}
+                className="h-8 px-3 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200 shadow-sm"
+              >
+                {isExportingCsv ? (
+                  <Loader2 className="w-3.5 h-3.5 sm:mr-1.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 sm:mr-1.5" />
+                )}
+                <span className="hidden sm:inline">
+                  Export CSV ({counts[activeTab as keyof typeof counts] || 0})
+                </span>
+              </Button>
             )}
 
             <Button variant="ghost" size="sm" className="h-8 px-2 text-xs font-semibold text-slate-500 hover:text-slate-900 hover:bg-slate-100" onClick={() => fetchPage(0)}>
@@ -1965,6 +2240,22 @@ export default function InventoryPage() {
               <Button size="sm" onClick={handleBulkTransfer} className="h-8 px-4 text-xs font-semibold bg-white text-slate-900 hover:bg-slate-100 rounded-xl shadow-sm transition-none whitespace-nowrap">
                 <Truck className="w-3.5 h-3.5 mr-1.5" /> Bulk Transfer
               </Button>
+
+              {activeTab !== 'gifting' && activeTab !== 'packaging' && (
+                <Button
+                  size="sm"
+                  disabled={isExportingCsv}
+                  onClick={() => handleExportCsv('selected')}
+                  className="h-8 px-3.5 text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white rounded-xl shadow-sm transition-none whitespace-nowrap"
+                >
+                  {isExportingCsv ? (
+                    <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 mr-1.5" />
+                  )}
+                  Export CSV
+                </Button>
+              )}
               
               <Button size="icon" variant="ghost" onClick={() => setSelectedIds([])} className="h-8 w-8 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl ml-1 transition-none shrink-0">
                 <X className="w-4 h-4" />
