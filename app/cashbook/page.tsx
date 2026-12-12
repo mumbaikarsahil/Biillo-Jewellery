@@ -46,6 +46,26 @@ type Denominations = {
   "20": string; "10": string; "5": string; "2": string; "1": string;
 };
 
+const EMPTY_DENOMINATIONS: Denominations = {
+  "500": "", "200": "", "100": "", "50": "",
+  "20": "", "10": "", "5": "", "2": "", "1": ""
+};
+
+const normalizeDenominations = (raw: any): Denominations => {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try { parsed = JSON.parse(raw); } catch { parsed = {}; }
+  }
+  const result: Denominations = { ...EMPTY_DENOMINATIONS };
+  if (parsed && typeof parsed === "object") {
+    (Object.keys(EMPTY_DENOMINATIONS) as (keyof Denominations)[]).forEach((k) => {
+      const val = parsed[k];
+      result[k] = val !== null && val !== undefined ? String(val) : "";
+    });
+  }
+  return result;
+};
+
 export default function DailyCashbook() {
   const { appUser } = useAuth();
   const [date, setDate] = useState(format(new Date(), "yyyy-MM-dd"));
@@ -95,50 +115,97 @@ export default function DailyCashbook() {
   const fetchCashbookData = async () => {
     setIsLoading(true);
     try {
-      const startOfDay = `${date}T00:00:00.000Z`;
-      const endOfDay = `${date}T23:59:59.999Z`;
+      // Use IST bounds so morning/late-evening Mumbai entries stay on the right date
+      const startOfDay = `${date}T00:00:00+05:30`;
+      const endOfDay = `${date}T23:59:59.999+05:30`;
 
-      // 1. Fetch Auto-Transactions (Invoices — include voucher_code & voucher_discount)
+      const isCancelledOrVoid = (status?: string | null) => {
+        const s = String(status || '').trim().toUpperCase();
+        return s === 'CANCELLED' || s === 'CANCELED' || s === 'VOID' || s === 'VOIDED';
+      };
+
+      // 1. Fetch Auto-Transactions (Invoices)
       const { data: invData } = await supabase
         .from('invoices')
-        .select('invoice_number, final_total, advance_adjusted, kitty_payment, wallet_payment, payment_mode, split_payments, voucher_code, voucher_discount, customers(full_name)')
+        .select('invoice_number, final_total, advance_adjusted, kitty_payment, wallet_payment, payment_mode, split_payments, voucher_code, voucher_discount, status, customers(full_name)')
         .eq('warehouse_id', selectedLocation)
         .gte('created_at', startOfDay)
-        .lte('created_at', endOfDay)
-        .neq('status', 'CANCELLED');
+        .lte('created_at', endOfDay);
 
-      // 2. Fetch Custom Order Payments collected TODAY (decoupled from join to avoid FK errors)
+      const activeInvoices = (invData || []).filter((i: any) => !isCancelledOrVoid(i.status));
+
+      // 2A. Fetch Custom Order Payments collected TODAY (uses payment_date, NOT created_at)
       const { data: rawOrdPayments, error: ordErr } = await supabase
         .from('custom_order_payments')
-        .select('id, order_id, amount, payment_mode, created_at')
-        .gte('created_at', startOfDay)
-        .lte('created_at', endOfDay)
+        .select('*')
+        .gte('payment_date', startOfDay)
+        .lte('payment_date', endOfDay)
         .gt('amount', 0);
 
       if (ordErr) {
-        console.error("Order Advances Fetch Error:", ordErr.message, ordErr.code, ordErr.details);
+        console.error("Order Payments Fetch Error:", ordErr.message, ordErr.code, ordErr.details);
       }
 
       let ordPayData: any[] = [];
+      const paidOrderIdsToday = new Set<string>();
+
       if (rawOrdPayments && rawOrdPayments.length > 0) {
-        const orderIds = Array.from(new Set(rawOrdPayments.map((p: any) => p.order_id).filter(Boolean)));
-        const { data: matchedOrders, error: matchErr } = await supabase
-          .from('custom_orders')
-          .select('id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount')
-          .in('id', orderIds)
-          .eq('origin_warehouse_id', selectedLocation)
-          .neq('status', 'CANCELLED');
+        const orderIds = Array.from(
+          new Set(rawOrdPayments.map((p: any) => p.custom_order_id || p.order_id).filter(Boolean))
+        );
 
-        if (matchErr) {
-          console.error("Matched Custom Orders Error:", matchErr.message, matchErr.code);
+        if (orderIds.length > 0) {
+          const { data: matchedOrders, error: matchErr } = await supabase
+            .from('custom_orders')
+            .select('id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount, advance_paid')
+            .in('id', orderIds)
+            .eq('origin_warehouse_id', selectedLocation);
+
+          if (matchErr) {
+            console.error("Matched Custom Orders Error:", matchErr.message, matchErr.code);
+          }
+
+          const orderMap = Object.fromEntries(
+            (matchedOrders || [])
+              .filter((o: any) => !isCancelledOrVoid(o.status))
+              .map((o: any) => [o.id, o])
+          );
+
+          rawOrdPayments.forEach((p: any) => {
+            const linkedId = p.custom_order_id || p.order_id;
+            if (linkedId && orderMap[linkedId]) {
+              paidOrderIdsToday.add(linkedId);
+              ordPayData.push({ ...p, custom_orders: orderMap[linkedId] });
+            }
+          });
         }
-
-        const orderMap = Object.fromEntries((matchedOrders || []).map((o: any) => [o.id, o]));
-        ordPayData = rawOrdPayments
-          .filter((p: any) => orderMap[p.order_id])
-          .map((p: any) => ({ ...p, custom_orders: orderMap[p.order_id] }));
       }
-      
+
+      // 2B. Fallback: Custom Orders created TODAY with advance_paid > 0 (no payment_mode column)
+      const { data: directOrdersToday, error: directOrdErr } = await supabase
+        .from('custom_orders')
+        .select('id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount, advance_paid')
+        .eq('origin_warehouse_id', selectedLocation)
+        .gte('created_at', startOfDay)
+        .lte('created_at', endOfDay)
+        .gt('advance_paid', 0);
+
+      if (directOrdErr) {
+        console.error("Direct Custom Orders Error:", directOrdErr.message, directOrdErr.code);
+      }
+
+      (directOrdersToday || [])
+        .filter((o: any) => !isCancelledOrVoid(o.status) && !paidOrderIdsToday.has(o.id))
+        .forEach((o: any) => {
+          ordPayData.push({
+            id: `fallback-${o.id}`,
+            amount: o.advance_paid,
+            payment_mode: 'CASH',
+            custom_orders: o,
+          });
+        });
+
+
       // 3. Fetch Harvesting Plan (HP) / Kitty Installments
       const { data: kittyData, error: kittyErr } = await supabase
         .from('kitty_installments')
@@ -153,15 +220,13 @@ export default function DailyCashbook() {
         .eq('kitty_plans.warehouse_id', selectedLocation)
         .gte('payment_date', startOfDay)
         .lte('payment_date', endOfDay);
-
-      if (ordErr) console.error("Order Advances Fetch Error:", ordErr);
       if (kittyErr) console.error("Kitty Fetch Error:", kittyErr.message, kittyErr.code);
 
       // 4. Resolve Voucher -> Distributor Name & Sales Executive Name
       const voucherCodes = Array.from(
         new Set(
           [
-            ...(invData || []).map((i: any) => i.voucher_code),
+            ...(activeInvoices || []).map((i: any) => i.voucher_code),
             ...(ordPayData || []).map((p: any) => {
               const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
               return ord?.voucher_code;
@@ -243,16 +308,36 @@ export default function DailyCashbook() {
       let parsedTx: any[] = [];
       let calcSummary: Record<string, number> = { CASH: 0, CARD: 0, UPI: 0, ADV: 0, HP: 0 };
 
-      // Parse Invoices (Today's payments -> CASH/UPI/CARD; Settled Advance -> ADV)
-      invData?.forEach((inv: any) => {
+      // Parse Invoices (Today's payments -> CASH/UPI/CARD; Used Advance shown inline on Party Name)
+      activeInvoices.forEach((inv: any) => {
         const { party, partySub } = resolveParty(inv.voucher_code, inv.voucher_discount);
+        const advAdjusted = Number(inv.advance_adjusted || 0);
+
+        if (advAdjusted > 0) {
+          calcSummary['ADV'] = (calcSummary['ADV'] || 0) + advAdjusted;
+        }
+
+        const partyWithAdv =
+          advAdjusted > 0
+            ? `${party} (adv: ${advAdjusted.toLocaleString('en-IN')})`
+            : party;
 
         if (inv.split_payments && Object.keys(inv.split_payments).length > 0) {
+          let advShown = false;
           Object.entries(inv.split_payments).forEach(([mode, amt]) => {
             const numAmt = Number(amt);
             if (numAmt > 0 && ['cash', 'card', 'upi', 'bank'].includes(mode.toLowerCase())) {
               const finalMode = normalizeMode(mode);
-              parsedTx.push({ bno: inv.invoice_number, party, partySub, amount: numAmt, payment: finalMode, tag: "SALE", clt: "SI" });
+              parsedTx.push({
+                bno: inv.invoice_number,
+                party: !advShown ? partyWithAdv : party,
+                partySub,
+                amount: numAmt,
+                payment: finalMode,
+                tag: "SALE",
+                clt: "SI",
+              });
+              advShown = true;
               calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
             }
           });
@@ -260,31 +345,24 @@ export default function DailyCashbook() {
           const netCollectedToday = Math.max(
             0,
             Number(inv.final_total) -
-              Number(inv.advance_adjusted || 0) -
+              advAdjusted -
               Number(inv.kitty_payment || 0) -
               Number(inv.wallet_payment || 0)
           );
 
           if (netCollectedToday > 0) {
             const finalMode = normalizeMode(inv.payment_mode);
-            parsedTx.push({ bno: inv.invoice_number, party, partySub, amount: netCollectedToday, payment: finalMode, tag: "SALE", clt: "SI" });
+            parsedTx.push({
+              bno: inv.invoice_number,
+              party: partyWithAdv,
+              partySub,
+              amount: netCollectedToday,
+              payment: finalMode,
+              tag: "SALE",
+              clt: "SI",
+            });
             calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
           }
-        }
-
-        // ✨ Pop up settled advance under ADV when the Tax Invoice is fulfilled
-        const advAdjusted = Number(inv.advance_adjusted || 0);
-        if (advAdjusted > 0) {
-          parsedTx.push({
-            bno: inv.invoice_number,
-            party,
-            partySub,
-            amount: advAdjusted,
-            payment: 'ADV',
-            tag: "ADV",
-            clt: "SI",
-          });
-          calcSummary['ADV'] = (calcSummary['ADV'] || 0) + advAdjusted;
         }
       });
 
@@ -350,15 +428,15 @@ export default function DailyCashbook() {
         .eq('record_date', date)
         .maybeSingle();
 
-      if (cbData) {
-        setYesterdayCash(cbData.yesterday_cash?.toString() || "");
-        setCashInOut([...(cbData.cash_in_out || []), ...Array(2).fill({ particulars: "", amount: "" })]);
-        setExpenses([...(cbData.expenses || []), ...Array(2).fill({ particulars: "", amount: "" })]);
-        setDenominations({ ...denominations, ...(cbData.denominations || {}) });
-      } else {
-        setCashInOut(Array(2).fill({ particulars: "", amount: "" }));
-        setExpenses(Array(2).fill({ particulars: "", amount: "" }));
-        setDenominations({ "500": "", "200": "", "100": "", "50": "", "20": "", "10": "", "5": "", "2": "", "1": "" });
+        if (cbData) {
+          setYesterdayCash(cbData.yesterday_cash?.toString() || "");
+          setCashInOut([...(cbData.cash_in_out || []), { particulars: "", amount: "" }, { particulars: "", amount: "" }]);
+          setExpenses([...(cbData.expenses || []), { particulars: "", amount: "" }, { particulars: "", amount: "" }]);
+          setDenominations(normalizeDenominations(cbData.denominations));
+        } else {
+          setCashInOut([{ particulars: "", amount: "" }, { particulars: "", amount: "" }]);
+          setExpenses([{ particulars: "", amount: "" }, { particulars: "", amount: "" }]);
+          setDenominations({ ...EMPTY_DENOMINATIONS });
 
         const prevDate = new Date(date);
         prevDate.setDate(prevDate.getDate() - 1);
@@ -410,28 +488,39 @@ export default function DailyCashbook() {
     if (!selectedLocation || !appUser?.company_id) return toast.error("Location or Company context missing.");
     setIsSaving(true);
     try {
+      const cleanDenoms = normalizeDenominations(denominations);
       const payload = {
         company_id: appUser.company_id,
         warehouse_id: selectedLocation,
         record_date: date,
         yesterday_cash: numYesterdayCash,
-        closing_balance: closingBalance, // Stored to be fetched as tomorrow's yesterday_cash
+        closing_balance: closingBalance,
         cash_in_out: cashInOut.filter(r => r.particulars || r.amount),
         expenses: expenses.filter(r => r.particulars || r.amount),
-        denominations: denominations,
+        denominations: cleanDenoms,
         created_by: appUser.id || appUser.user_id,
         updated_at: new Date().toISOString()
       };
 
-      const { error } = await supabase.from('daily_cashbooks').upsert(payload, { onConflict: 'warehouse_id, record_date' });
+      const { data: savedRow, error } = await supabase
+        .from('daily_cashbooks')
+        .upsert(payload, { onConflict: 'warehouse_id,record_date' })
+        .select('id, denominations')
+        .single();
+
       if (error) throw error;
+      if (!savedRow) throw new Error("Save was blocked (check daily_cashbooks RLS policy).");
+
+      setDenominations(normalizeDenominations(savedRow.denominations));
       toast.success("Cashbook saved successfully.");
     } catch (error: any) {
+      console.error("Cashbook Save Error:", error);
       toast.error(`Save failed: ${error.message}`);
     } finally {
       setIsSaving(false);
     }
   };
+
 
   const handleUpdateArray = (setter: any, array: any[], index: number, field: string, value: string) => {
     const newArray = [...array];
@@ -601,11 +690,13 @@ export default function DailyCashbook() {
                 <div key={note} className="flex border-b border-slate-300 min-h-[24px]">
                   <div className="flex-1 p-1 text-center font-bold border-r border-black bg-[#fff2cc]">{note}</div>
                   <div className="flex-1 border-r border-black bg-white">
-                    <SheetInput 
+                  <SheetInput 
                       type="number" 
                       align="center" 
-                      value={denominations[note]} 
-                      onChange={(e) => setDenominations({...denominations, [note]: e.target.value})} 
+                      value={denominations[note] ?? ""} 
+                      onChange={(e) =>
+                        setDenominations((prev) => ({ ...prev, [note]: e.target.value }))
+                      } 
                     />
                   </div>
                   <div className="flex-1 p-1 text-right font-mono bg-white flex items-center justify-end pr-2">{val > 0 ? val.toLocaleString() : "0"}</div>
