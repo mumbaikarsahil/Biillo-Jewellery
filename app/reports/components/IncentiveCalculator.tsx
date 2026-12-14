@@ -2,9 +2,10 @@
 
 import React, { useEffect, useState, useMemo } from 'react'
 import { format } from 'date-fns'
-import { 
-  Calculator, Download, Loader2, Plus, Trash2, 
-  TrendingUp, Calendar, User, Settings2, IndianRupee, FileText, Save
+import {
+  Calculator, Download, Loader2, Plus, Trash2,
+  TrendingUp, Calendar, User, Settings2, IndianRupee, FileText, Save,
+  BarChart3, PieChart, Award
 } from 'lucide-react'
 
 import { useAuth } from '@/hooks/useAuth'
@@ -13,13 +14,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useToast } from '@/hooks/use-toast'
-import { Label } from '@/components/ui/label' 
+import { Label } from '@/components/ui/label'
 import {
-  Select, SelectContent, SelectItem, 
-  SelectTrigger, SelectValue 
+  Select, SelectContent, SelectItem,
+  SelectTrigger, SelectValue
 } from '@/components/ui/select'
 import {
-  Table, TableBody, TableCell, TableHead, 
+  Table, TableBody, TableCell, TableHead,
   TableHeader, TableRow
 } from '@/components/ui/table'
 
@@ -30,28 +31,36 @@ interface IncentiveRule {
   percentage: number;
 }
 
+const TIER_COLORS = [
+  { bar: 'bg-sky-500', dot: 'bg-sky-500', badge: 'bg-sky-50 text-sky-700 border-sky-200' },
+  { bar: 'bg-indigo-500', dot: 'bg-indigo-500', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  { bar: 'bg-emerald-500', dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  { bar: 'bg-amber-500', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
+  { bar: 'bg-purple-500', dot: 'bg-purple-500', badge: 'bg-purple-50 text-purple-700 border-purple-200' },
+]
+
 export function IncentiveCalculator() {
   const { appUser } = useAuth()
   const { toast } = useToast()
-  
+
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [isSavingRules, setIsSavingRules] = useState(false)
-  
+
   const [invoices, setInvoices] = useState<any[]>([])
   const [staffList, setStaffList] = useState<any[]>([])
-  
+
   // Filters
   const [selectedStaff, setSelectedStaff] = useState<string>('all')
   const [startDate, setStartDate] = useState(() => {
-    const d = new Date(); d.setDate(1); return d.toISOString().split('T')[0]; 
+    const d = new Date(); d.setDate(1); return d.toISOString().split('T')[0];
   })
   const [endDate, setEndDate] = useState(() => new Date().toISOString().split('T')[0])
-  
+
   // Calculation Toggles
   const [baseCalculation, setBaseCalculation] = useState<'taxable_value' | 'subtotal'>('taxable_value')
 
-  // Dynamic Rules Engine (Defaults to empty until loaded from DB)
+  // Dynamic Rules Engine
   const [rules, setRules] = useState<IncentiveRule[]>([])
 
   // 1. Fetch Staff List & Saved Incentive Rules
@@ -59,14 +68,12 @@ export function IncentiveCalculator() {
     async function fetchInitialData() {
       if (!appUser?.company_id) return;
 
-      // Fetch Staff
       const { data: staffData } = await supabase
         .from('profiles')
         .select('id, full_name, role')
         .eq('is_active', true)
       if (staffData) setStaffList(staffData)
 
-      // Fetch Saved Rules
       const { data: rulesData } = await supabase
         .from('incentive_rules')
         .select('*')
@@ -81,7 +88,6 @@ export function IncentiveCalculator() {
           percentage: Number(r.percentage)
         })))
       } else {
-        // Fallback default rules if table is empty
         setRules([
           { id: '1', minAmount: 0, maxAmount: 21999, percentage: 1 },
           { id: '2', minAmount: 22000, maxAmount: 51999, percentage: 1.5 },
@@ -133,38 +139,114 @@ export function IncentiveCalculator() {
     return () => clearTimeout(delay)
   }, [appUser, selectedStaff, startDate, endDate])
 
-  // 3. Process Data against Rules Engine
+  // 3. Process Data against Rules Engine + Build Visual Analytics
   const processedData = useMemo(() => {
     let totalBase = 0;
     let totalIncentive = 0;
 
+    const staffMap = new Map<string, { staffName: string; invoiceCount: number; totalBase: number; totalIncentive: number }>();
+    const tierMap = new Map<string, { id: string; label: string; percentage: number; count: number; totalBase: number; totalIncentive: number; colorIndex: number }>();
+    const dailyMap = new Map<string, { dateKey: string; label: string; count: number; totalBase: number; totalIncentive: number }>();
+
+    // Seed all configured tiers so even 0-count tiers appear in the legend
+    rules.forEach((r, idx) => {
+      tierMap.set(r.id, {
+        id: r.id,
+        label: `Tier ${idx + 1} (${r.percentage}%)`,
+        percentage: r.percentage,
+        count: 0,
+        totalBase: 0,
+        totalIncentive: 0,
+        colorIndex: idx % TIER_COLORS.length
+      });
+    });
+
     const detailedInvoices = invoices.map(inv => {
-      const baseAmt = baseCalculation === 'taxable_value' 
-        ? (Number(inv.taxable_value) || 0) 
+      const baseAmt = baseCalculation === 'taxable_value'
+        ? (Number(inv.taxable_value) || 0)
         : (Number(inv.subtotal) || 0);
 
       const applicableRule = rules.find(r => baseAmt >= r.minAmount && baseAmt <= r.maxAmount);
       const appliedPercent = applicableRule ? applicableRule.percentage : 0;
-      
       const earnedIncentive = (baseAmt * appliedPercent) / 100;
+      const staffName = inv.profiles?.full_name || 'Unknown Staff';
 
       totalBase += baseAmt;
       totalIncentive += earnedIncentive;
 
+      // Staff aggregation
+      const prevStaff = staffMap.get(staffName) || { staffName, invoiceCount: 0, totalBase: 0, totalIncentive: 0 };
+      prevStaff.invoiceCount += 1;
+      prevStaff.totalBase += baseAmt;
+      prevStaff.totalIncentive += earnedIncentive;
+      staffMap.set(staffName, prevStaff);
+
+      // Tier aggregation
+      const tierKey = applicableRule ? applicableRule.id : 'unmatched';
+      if (!tierMap.has(tierKey)) {
+        tierMap.set(tierKey, {
+          id: tierKey,
+          label: 'Unmatched (0%)',
+          percentage: 0,
+          count: 0,
+          totalBase: 0,
+          totalIncentive: 0,
+          colorIndex: 4
+        });
+      }
+      const tEntry = tierMap.get(tierKey)!;
+      tEntry.count += 1;
+      tEntry.totalBase += baseAmt;
+      tEntry.totalIncentive += earnedIncentive;
+
+      // Daily trend aggregation
+      const dateObj = new Date(inv.created_at);
+      const dateKey = format(dateObj, 'yyyy-MM-dd');
+      const prevDay = dailyMap.get(dateKey) || {
+        dateKey,
+        label: format(dateObj, 'dd MMM'),
+        count: 0,
+        totalBase: 0,
+        totalIncentive: 0
+      };
+      prevDay.count += 1;
+      prevDay.totalBase += baseAmt;
+      prevDay.totalIncentive += earnedIncentive;
+      dailyMap.set(dateKey, prevDay);
+
       return {
         ...inv,
-        staffName: inv.profiles?.full_name || 'Unknown Staff',
+        staffName,
         baseAmt,
         appliedPercent,
         earnedIncentive
       }
     });
 
+    const staffBreakdown = Array.from(staffMap.values())
+      .map(s => ({
+        ...s,
+        avgRate: s.totalBase > 0 ? (s.totalIncentive / s.totalBase) * 100 : 0
+      }))
+      .sort((a, b) => b.totalIncentive - a.totalIncentive);
+
+    const tierBreakdown = Array.from(tierMap.values());
+
+    const dailyTrend = Array.from(dailyMap.values()).sort((a, b) =>
+      a.dateKey.localeCompare(b.dateKey)
+    );
+
+    const avgRate = totalBase > 0 ? (totalIncentive / totalBase) * 100 : 0;
+
     return {
       details: detailedInvoices,
       totalBase,
       totalIncentive,
-      invoiceCount: detailedInvoices.length
+      avgRate,
+      invoiceCount: detailedInvoices.length,
+      staffBreakdown,
+      tierBreakdown,
+      dailyTrend
     }
   }, [invoices, rules, baseCalculation])
 
@@ -182,14 +264,13 @@ export function IncentiveCalculator() {
     setRules(rules.map(r => r.id === id ? { ...r, [field]: value } : r));
   }
 
-  // ✨ Save Rules to Database
+  // Save Rules to Database
   const handleSaveRules = async () => {
     if (!appUser?.company_id) return;
     setIsSavingRules(true);
     try {
-      // Wipe existing rules for this company to avoid stale data
       await supabase.from('incentive_rules').delete().eq('company_id', appUser.company_id);
-      
+
       if (rules.length > 0) {
         const payload = rules.map(r => ({
           company_id: appUser.company_id,
@@ -197,7 +278,7 @@ export function IncentiveCalculator() {
           max_amount: r.maxAmount,
           percentage: r.percentage
         }));
-        
+
         const { error } = await supabase.from('incentive_rules').insert(payload);
         if (error) throw error;
       }
@@ -217,8 +298,8 @@ export function IncentiveCalculator() {
     setExporting(true)
 
     const headers = [
-      "Date", "Invoice Number", "Billed By", 
-      `Base Amount (${baseCalculation === 'taxable_value' ? 'Post-Discount' : 'Pre-Discount'})`, 
+      "Date", "Invoice Number", "Billed By",
+      `Base Amount (${baseCalculation === 'taxable_value' ? 'Post-Discount' : 'Pre-Discount'})`,
       "Applied Rate (%)", "Incentive Earned (Rs)"
     ];
 
@@ -247,17 +328,20 @@ export function IncentiveCalculator() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    
+
     setExporting(false)
     toast({ title: "Export Complete", description: "Incentive Report downloaded securely." })
   }
 
+  const maxStaffIncentive = Math.max(...processedData.staffBreakdown.map(s => s.totalIncentive), 1);
+  const maxDailyIncentive = Math.max(...processedData.dailyTrend.map(d => d.totalIncentive), 1);
+
   return (
     <div className="space-y-6 animate-in fade-in duration-500">
-      
+
       {/* --- TOP FILTERS BAR --- */}
       <div className="flex flex-col sm:flex-row gap-3 bg-white p-4 rounded-2xl border border-gray-200 shadow-sm items-end">
-        
+
         <div className="space-y-1.5 flex-1 w-full">
           <Label className="text-[10px] font-bold text-gray-500 uppercase tracking-widest pl-1">Target Staff</Label>
           <Select value={selectedStaff} onValueChange={setSelectedStaff}>
@@ -291,7 +375,7 @@ export function IncentiveCalculator() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
+
         {/* --- LEFT: RULE CONFIGURATION ENGINE --- */}
         <div className="lg:col-span-1 space-y-4">
           <Card className="bg-white border-gray-200 shadow-sm rounded-2xl overflow-hidden flex flex-col">
@@ -301,7 +385,7 @@ export function IncentiveCalculator() {
               </CardTitle>
             </CardHeader>
             <CardContent className="p-5 space-y-5 flex-1">
-              
+
               <div className="space-y-2">
                 <Label className="text-xs font-bold text-gray-700">Calculate Incentives On:</Label>
                 <Select value={baseCalculation} onValueChange={(val: any) => setBaseCalculation(val)}>
@@ -322,12 +406,15 @@ export function IncentiveCalculator() {
                     <Plus className="w-3 h-3 mr-1" /> Add Tier
                   </Button>
                 </div>
-                
-                <div className="space-y-2 max-h-[300px] overflow-y-auto custom-scrollbar pr-1">
+
+                <div className="space-y-2 max-h-[340px] overflow-y-auto custom-scrollbar pr-1">
                   {rules.map((rule, index) => (
                     <div key={rule.id} className="p-3 bg-gray-50 border border-gray-200 rounded-xl relative group">
-                      <div className="text-[10px] font-bold text-gray-400 mb-2 uppercase tracking-widest">Tier {index + 1}</div>
-                      
+                      <div className="text-[10px] font-bold text-gray-400 mb-2 uppercase tracking-widest flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${TIER_COLORS[index % TIER_COLORS.length].dot}`} />
+                        Tier {index + 1}
+                      </div>
+
                       <div className="grid grid-cols-2 gap-2 mb-2">
                         <div>
                           <Label className="text-[9px] text-gray-500 font-semibold uppercase">Min Amount (₹)</Label>
@@ -338,7 +425,7 @@ export function IncentiveCalculator() {
                           <Input type="number" className="h-8 text-xs font-mono" value={rule.maxAmount} onChange={(e) => updateRule(rule.id, 'maxAmount', Number(e.target.value))} />
                         </div>
                       </div>
-                      
+
                       <div>
                         <Label className="text-[9px] text-gray-500 font-semibold uppercase">Incentive Rate (%)</Label>
                         <div className="relative">
@@ -367,40 +454,189 @@ export function IncentiveCalculator() {
           </Card>
         </div>
 
-        {/* --- RIGHT: LIVE RESULTS & DASHBOARD --- */}
+        {/* --- RIGHT: LIVE RESULTS, GRAPHICAL SUMMARY & LEDGER --- */}
         <div className="lg:col-span-2 flex flex-col gap-4">
-          
+
           {/* KPIs */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <Card className="shadow-sm border-gray-200 rounded-2xl overflow-hidden bg-white">
-              <CardContent className="p-5">
-                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
-                  <FileText className="h-3.5 w-3.5 text-gray-400" /> Eligible Invoices
+              <CardContent className="p-4">
+                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1 flex items-center gap-1.5">
+                  <FileText className="h-3.5 w-3.5 text-gray-400" /> Invoices
                 </p>
-                {loading ? <div className="h-8 w-16 bg-gray-100 rounded animate-pulse" /> : <p className="text-3xl font-bold text-gray-900">{processedData.invoiceCount}</p>}
+                {loading ? <div className="h-7 w-14 bg-gray-100 rounded animate-pulse" /> : <p className="text-2xl font-bold text-gray-900">{processedData.invoiceCount}</p>}
               </CardContent>
             </Card>
             <Card className="shadow-sm border-gray-200 rounded-2xl overflow-hidden bg-white">
-              <CardContent className="p-5">
-                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
-                  <IndianRupee className="h-3.5 w-3.5 text-gray-400" /> Total Base Value
+              <CardContent className="p-4">
+                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1 flex items-center gap-1.5">
+                  <IndianRupee className="h-3.5 w-3.5 text-gray-400" /> Base Sales
                 </p>
-                {loading ? <div className="h-8 w-24 bg-gray-100 rounded animate-pulse" /> : <p className="text-3xl font-bold text-gray-900">₹{processedData.totalBase.toLocaleString()}</p>}
+                {loading ? <div className="h-7 w-20 bg-gray-100 rounded animate-pulse" /> : <p className="text-2xl font-bold text-gray-900">₹{Math.round(processedData.totalBase).toLocaleString('en-IN')}</p>}
               </CardContent>
             </Card>
             <Card className="shadow-sm border-emerald-200 rounded-2xl overflow-hidden bg-emerald-50/50">
-              <CardContent className="p-5">
-                <p className="text-[10px] font-bold text-emerald-600 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
-                  <Calculator className="h-3.5 w-3.5" /> Total Earned
+              <CardContent className="p-4">
+                <p className="text-[10px] font-bold text-emerald-600 uppercase tracking-widest mb-1 flex items-center gap-1.5">
+                  <Calculator className="h-3.5 w-3.5" /> Earned
                 </p>
-                {loading ? <div className="h-8 w-24 bg-emerald-100 rounded animate-pulse" /> : <p className="text-3xl font-bold text-emerald-700">₹{processedData.totalIncentive.toLocaleString()}</p>}
+                {loading ? <div className="h-7 w-20 bg-emerald-100 rounded animate-pulse" /> : <p className="text-2xl font-bold text-emerald-700">₹{Math.round(processedData.totalIncentive).toLocaleString('en-IN')}</p>}
+              </CardContent>
+            </Card>
+            <Card className="shadow-sm border-blue-200 rounded-2xl overflow-hidden bg-blue-50/40">
+              <CardContent className="p-4">
+                <p className="text-[10px] font-bold text-[#0078D7] uppercase tracking-widest mb-1 flex items-center gap-1.5">
+                  <TrendingUp className="h-3.5 w-3.5" /> Avg Rate
+                </p>
+                {loading ? <div className="h-7 w-14 bg-blue-100 rounded animate-pulse" /> : <p className="text-2xl font-bold text-[#0078D7]">{processedData.avgRate.toFixed(2)}%</p>}
               </CardContent>
             </Card>
           </div>
 
+          {/* GRAPHICAL SUMMARY ROW: STAFF LEADERBOARD + TIER DISTRIBUTION */}
+          {!loading && processedData.invoiceCount > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+
+              {/* 1. Staff Incentive Leaderboard */}
+              <Card className="shadow-sm border-gray-200 rounded-2xl bg-white overflow-hidden">
+                <CardHeader className="px-4 py-3 border-b border-gray-100 bg-gray-50/50">
+                  <CardTitle className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
+                    <Award className="w-3.5 h-3.5 text-emerald-600" /> Staff Incentive Leaderboard
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-4 space-y-3 max-h-[240px] overflow-y-auto custom-scrollbar">
+                  {processedData.staffBreakdown.map((staff, idx) => {
+                    const widthPct = Math.max(4, Math.round((staff.totalIncentive / maxStaffIncentive) * 100));
+                    return (
+                      <div key={staff.staffName} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[10px] font-black text-gray-400 w-4">#{idx + 1}</span>
+                            <span className="font-bold text-gray-800 truncate">{staff.staffName}</span>
+                            <span className="text-[10px] text-gray-400 shrink-0">({staff.invoiceCount} inv)</span>
+                          </div>
+                          <span className="font-mono font-bold text-emerald-700 shrink-0 ml-2">
+                            ₹{Math.round(staff.totalIncentive).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div className="w-full bg-gray-100 rounded-full h-2 overflow-hidden">
+                          <div
+                            className="bg-emerald-500 h-full rounded-full transition-all duration-500"
+                            style={{ width: `${widthPct}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-between text-[10px] text-gray-400 font-mono">
+                          <span>Base: ₹{Math.round(staff.totalBase).toLocaleString('en-IN')}</span>
+                          <span>Eff: {staff.avgRate.toFixed(2)}%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </CardContent>
+              </Card>
+
+              {/* 2. Tier Distribution Breakdown */}
+              <Card className="shadow-sm border-gray-200 rounded-2xl bg-white overflow-hidden">
+                <CardHeader className="px-4 py-3 border-b border-gray-100 bg-gray-50/50">
+                  <CardTitle className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
+                    <PieChart className="w-3.5 h-3.5 text-[#0078D7]" /> Payout by Saved Tier
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-4 space-y-4">
+                  {/* Stacked Proportion Bar */}
+                  <div className="w-full h-3.5 bg-gray-100 rounded-full overflow-hidden flex">
+                    {processedData.tierBreakdown.map((tier) => {
+                      const sharePct = processedData.totalIncentive > 0
+                        ? (tier.totalIncentive / processedData.totalIncentive) * 100
+                        : 0;
+                      if (sharePct <= 0) return null;
+                      return (
+                        <div
+                          key={tier.id}
+                          className={`${TIER_COLORS[tier.colorIndex].bar} h-full transition-all duration-500`}
+                          style={{ width: `${sharePct}%` }}
+                          title={`${tier.label}: ₹${Math.round(tier.totalIncentive).toLocaleString('en-IN')} (${sharePct.toFixed(1)}%)`}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {/* Tier Legend Rows */}
+                  <div className="space-y-2 max-h-[175px] overflow-y-auto custom-scrollbar pr-1">
+                    {processedData.tierBreakdown.map((tier) => {
+                      const sharePct = processedData.totalIncentive > 0
+                        ? (tier.totalIncentive / processedData.totalIncentive) * 100
+                        : 0;
+                      return (
+                        <div key={tier.id} className="flex items-center justify-between text-xs p-2 rounded-lg bg-gray-50/80 border border-gray-100">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${TIER_COLORS[tier.colorIndex].dot}`} />
+                            <div className="truncate">
+                              <span className="font-bold text-gray-800">{tier.label}</span>
+                              <span className="text-[10px] text-gray-400 ml-1.5">{tier.count} inv</span>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 ml-2">
+                            <span className="font-mono font-bold text-gray-900">
+                              ₹{Math.round(tier.totalIncentive).toLocaleString('en-IN')}
+                            </span>
+                            <span className="text-[10px] font-mono text-gray-400 ml-1.5">
+                              ({sharePct.toFixed(0)}%)
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {/* 3. Daily Incentive Trend Bar Chart */}
+          {!loading && processedData.dailyTrend.length > 0 && (
+            <Card className="shadow-sm border-gray-200 rounded-2xl bg-white overflow-hidden">
+              <CardHeader className="px-4 py-3 border-b border-gray-100 bg-gray-50/50 flex flex-row items-center justify-between">
+                <CardTitle className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
+                  <BarChart3 className="w-3.5 h-3.5 text-indigo-600" /> Daily Incentive Trend
+                </CardTitle>
+                <span className="text-[10px] font-mono text-gray-400">
+                  {processedData.dailyTrend.length} active {processedData.dailyTrend.length === 1 ? 'day' : 'days'}
+                </span>
+              </CardHeader>
+              <CardContent className="p-4">
+                <div className="flex items-end gap-1.5 h-32 pt-4 overflow-x-auto custom-scrollbar">
+                  {processedData.dailyTrend.map((day) => {
+                    const heightPct = Math.max(8, Math.round((day.totalIncentive / maxDailyIncentive) * 100));
+                    return (
+                      <div
+                        key={day.dateKey}
+                        className="flex-1 min-w-[28px] max-w-[56px] flex flex-col items-center gap-1.5 group h-full justify-end"
+                        title={`${day.label}: ₹${Math.round(day.totalIncentive).toLocaleString('en-IN')} (${day.count} inv, Base ₹${Math.round(day.totalBase).toLocaleString('en-IN')})`}
+                      >
+                        <span className="text-[9px] font-mono font-bold text-emerald-700 opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
+                          ₹{Math.round(day.totalIncentive).toLocaleString('en-IN')}
+                        </span>
+                        <div className="w-full flex items-end justify-center flex-1">
+                          <div
+                            className="w-full max-w-[26px] bg-indigo-500/85 group-hover:bg-emerald-500 rounded-t-md transition-all duration-300"
+                            style={{ height: `${heightPct}%` }}
+                          />
+                        </div>
+                        <span className="text-[9px] font-mono text-gray-500 whitespace-nowrap">
+                          {day.label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
           {/* Detailed Ledger Table */}
           <Card className="shadow-sm border-gray-200 rounded-2xl flex-1 flex flex-col overflow-hidden bg-white">
-            <div className="overflow-x-auto max-h-[500px] custom-scrollbar">
+            <div className="overflow-x-auto max-h-[450px] custom-scrollbar">
               <Table>
                 <TableHeader className="bg-gray-50/90 sticky top-0 z-10 backdrop-blur-sm">
                   <TableRow className="border-gray-200 hover:bg-transparent">

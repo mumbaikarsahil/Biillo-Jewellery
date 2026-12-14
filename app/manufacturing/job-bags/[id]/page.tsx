@@ -175,7 +175,7 @@ export default function JobBagDetailPage() {
                 Issue Materials
               </TabsTrigger>
               <TabsTrigger value="receive" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent shadow-none h-full px-1 text-xs font-bold transition-all whitespace-nowrap">
-                Receive Finished
+                Receive Finished 
               </TabsTrigger>
               <TabsTrigger value="reconcile" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent shadow-none h-full px-1 text-xs font-bold transition-all whitespace-nowrap">
                 Reconciliation

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { format, isPast, addDays, addWeeks, addMonths } from "date-fns";
+import { format, isPast, isToday, startOfDay, endOfDay, addDays, addWeeks, addMonths } from "date-fns";
 import { 
   Search, Store, Package, Loader2, ArrowLeft, ChevronRight, ChevronLeft,
   RefreshCw, Database, CheckSquare, Filter, User, ShieldAlert, Phone,
@@ -217,30 +217,33 @@ export default function TrackVoucherPage() {
     let query = queryBuilder;
 
     // Status Filter
+    // Status Filter (only strictly before today counts as expired)
     if (activeFilter === "expired") {
-      query = query.in("status", ["distributed", "in_stock", "registered", "unclaimed"]).lt("expiry_date", new Date().toISOString());
+      query = query
+        .in("status", ["distributed", "in_stock", "registered", "unclaimed"])
+        .lt("expiry_date", startOfDay(new Date()).toISOString());
     } else if (activeFilter !== "all") {
       query = query.eq("status", activeFilter);
     }
 
-    // Time-to-Expiry Filter
+    // Time-to-Expiry Filter (includes today's expiring vouchers)
     if (expiryFilter !== "all") {
-      const todayStr = new Date().toISOString();
+      const todayStartStr = startOfDay(new Date()).toISOString();
       if (expiryFilter === "custom" && customExpiryStart && customExpiryEnd) {
-        query = query.gte('expiry_date', new Date(customExpiryStart).toISOString());
-        query = query.lte('expiry_date', new Date(customExpiryEnd).toISOString());
+        query = query.gte('expiry_date', startOfDay(new Date(customExpiryStart)).toISOString());
+        query = query.lte('expiry_date', endOfDay(new Date(customExpiryEnd)).toISOString());
       } else {
-        query = query.gte('expiry_date', todayStr); // Always look forward
-        
-        if (expiryFilter === "1_day") query = query.lte('expiry_date', addDays(new Date(), 1).toISOString());
-        else if (expiryFilter === "2_days") query = query.lte('expiry_date', addDays(new Date(), 2).toISOString());
-        else if (expiryFilter === "4_days") query = query.lte('expiry_date', addDays(new Date(), 4).toISOString());
-        else if (expiryFilter === "1_week") query = query.lte('expiry_date', addWeeks(new Date(), 1).toISOString());
-        else if (expiryFilter === "2_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 2).toISOString());
-        else if (expiryFilter === "3_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 3).toISOString());
-        else if (expiryFilter === "4_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 4).toISOString());
-        else if (expiryFilter === "1_month") query = query.lte('expiry_date', addMonths(new Date(), 1).toISOString());
-        else if (expiryFilter === "2_months") query = query.lte('expiry_date', addMonths(new Date(), 2).toISOString());
+        query = query.gte('expiry_date', todayStartStr);
+
+        if (expiryFilter === "1_day") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_days") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 2)).toISOString());
+        else if (expiryFilter === "4_days") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 4)).toISOString());
+        else if (expiryFilter === "1_week") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 2)).toISOString());
+        else if (expiryFilter === "3_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 3)).toISOString());
+        else if (expiryFilter === "4_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 4)).toISOString());
+        else if (expiryFilter === "1_month") query = query.lte('expiry_date', endOfDay(addMonths(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_months") query = query.lte('expiry_date', endOfDay(addMonths(new Date(), 2)).toISOString());
       }
     }
 
@@ -463,9 +466,19 @@ export default function TrackVoucherPage() {
   };
 
   const getDisplayStatus = (v: { status: string; expiry_date?: string | null }) => {
-    if ((v.status === 'distributed' || v.status === 'in_stock' || v.status === 'registered' || v.status === 'unclaimed') && v.expiry_date && isPast(new Date(v.expiry_date))) return 'expired';
+    const isActiveLifecycle =
+      v.status === 'distributed' ||
+      v.status === 'in_stock' ||
+      v.status === 'registered' ||
+      v.status === 'unclaimed';
+
+    if (isActiveLifecycle && v.expiry_date) {
+      const expDate = new Date(v.expiry_date);
+      if (isToday(expDate)) return 'expiring_today';
+      if (isPast(endOfDay(expDate))) return 'expired';
+    }
     return v.status;
-  };
+  };;
 
   const getActiveAssignment = (v: TrackedVoucher) => {
     if (!v.voucher_call_assignments || v.voucher_call_assignments.length === 0) return null;
@@ -480,6 +493,12 @@ export default function TrackVoucherPage() {
       case 'unclaimed': return <Badge variant="outline" className="bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 shadow-none font-medium">QR Pool</Badge>;
       case 'registered': return <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 shadow-none font-medium">Registered</Badge>;
       case 'redeemed': return <Badge variant="outline" className="bg-emerald-500 text-white border-emerald-600 shadow-none font-medium">Redeemed</Badge>;
+      case 'expiring_today':
+        return (
+          <Badge variant="outline" className="bg-amber-50 text-amber-700 border-amber-300 shadow-none font-semibold">
+            Expiring Today
+          </Badge>
+        );
       case 'expired':
       case 'voided': return <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 shadow-none font-medium capitalize">{status}</Badge>;
       default: return <Badge variant="secondary" className="shadow-none font-medium capitalize">{status}</Badge>;
@@ -609,30 +628,35 @@ export default function TrackVoucherPage() {
             voucher_call_assignments${requiresInnerJoin ? '!inner' : ''} (id, assigned_to, assigned_by, status, call_outcome, interest_level, call_notes)
           `);
 
-        if (activeFilter === "expired") {
-          query = query.in("status", ["distributed", "in_stock", "registered", "unclaimed"]).lt("expiry_date", new Date().toISOString());
-        } else if (activeFilter !== "all") {
-          query = query.eq("status", activeFilter);
-        }
+        // Status Filter (only strictly before today counts as expired)
+    if (activeFilter === "expired") {
+      query = query
+        .in("status", ["distributed", "in_stock", "registered", "unclaimed"])
+        .lt("expiry_date", startOfDay(new Date()).toISOString());
+    } else if (activeFilter !== "all") {
+      query = query.eq("status", activeFilter);
+    }
 
-        if (expiryFilter !== "all") {
-          const todayStr = new Date().toISOString();
-          if (expiryFilter === "custom" && customExpiryStart && customExpiryEnd) {
-            query = query.gte('expiry_date', new Date(customExpiryStart).toISOString());
-            query = query.lte('expiry_date', new Date(customExpiryEnd).toISOString());
-          } else {
-            query = query.gte('expiry_date', todayStr);
-            if (expiryFilter === "1_day") query = query.lte('expiry_date', addDays(new Date(), 1).toISOString());
-            else if (expiryFilter === "2_days") query = query.lte('expiry_date', addDays(new Date(), 2).toISOString());
-            else if (expiryFilter === "4_days") query = query.lte('expiry_date', addDays(new Date(), 4).toISOString());
-            else if (expiryFilter === "1_week") query = query.lte('expiry_date', addWeeks(new Date(), 1).toISOString());
-            else if (expiryFilter === "2_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 2).toISOString());
-            else if (expiryFilter === "3_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 3).toISOString());
-            else if (expiryFilter === "4_weeks") query = query.lte('expiry_date', addWeeks(new Date(), 4).toISOString());
-            else if (expiryFilter === "1_month") query = query.lte('expiry_date', addMonths(new Date(), 1).toISOString());
-            else if (expiryFilter === "2_months") query = query.lte('expiry_date', addMonths(new Date(), 2).toISOString());
-          }
-        }
+    // Time-to-Expiry Filter (includes today's expiring vouchers)
+    if (expiryFilter !== "all") {
+      const todayStartStr = startOfDay(new Date()).toISOString();
+      if (expiryFilter === "custom" && customExpiryStart && customExpiryEnd) {
+        query = query.gte('expiry_date', startOfDay(new Date(customExpiryStart)).toISOString());
+        query = query.lte('expiry_date', endOfDay(new Date(customExpiryEnd)).toISOString());
+      } else {
+        query = query.gte('expiry_date', todayStartStr);
+
+        if (expiryFilter === "1_day") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_days") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 2)).toISOString());
+        else if (expiryFilter === "4_days") query = query.lte('expiry_date', endOfDay(addDays(new Date(), 4)).toISOString());
+        else if (expiryFilter === "1_week") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 2)).toISOString());
+        else if (expiryFilter === "3_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 3)).toISOString());
+        else if (expiryFilter === "4_weeks") query = query.lte('expiry_date', endOfDay(addWeeks(new Date(), 4)).toISOString());
+        else if (expiryFilter === "1_month") query = query.lte('expiry_date', endOfDay(addMonths(new Date(), 1)).toISOString());
+        else if (expiryFilter === "2_months") query = query.lte('expiry_date', endOfDay(addMonths(new Date(), 2)).toISOString());
+      }
+    }
 
         if (matchingCustomerIds) query = query.in('customer_id', matchingCustomerIds);
         if (assigneeFilter !== "all") query = query.eq("voucher_call_assignments.assigned_to", assigneeFilter);

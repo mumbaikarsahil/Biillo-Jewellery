@@ -309,6 +309,7 @@ useEffect(() => {
         .from('job_bag_items')
         .select(`
           id, sku_reference, ornament_type, status, custom_order_id, repair_ticket_id, is_repair,
+          expected_gold_weight_g, expected_diamond_weight_cts,
           job_bags ( product_category )
         `)
         .eq('job_bag_id', jobId)
@@ -353,50 +354,58 @@ useEffect(() => {
       }
 
       // 3. Map the items using our perfectly sequenced numbers
-      const mappedItems: ReceiveItem[] = items.map((item: any, index: number) => {
-        const category = (item.ornament_type && item.ornament_type !== 'N/A') 
-                          ? item.ornament_type 
-                          : (item.job_bags?.product_category || 'Jewelry');
-                          
+      const mappedItems: ReceiveItem[] = items.map((item: any) => {
+        const category =
+          item.ornament_type && item.ornament_type !== 'N/A'
+            ? item.ornament_type
+            : item.job_bags?.product_category || 'Jewelry';
 
         const prefix = getCategoryPrefix(category);
-        
-        // Grab the sequential number and immediately increment it for the next loop
         const currentSerial = prefixSerialCounters[prefix]++;
+
+        const expGold = Number(item.expected_gold_weight_g || 0);
+        const expDia = Number(item.expected_diamond_weight_cts || 0);
+        const lr = parseFloat(laborRate) || 0;
+
+        const grossStr = expGold > 0 ? expGold.toString() : '';
+        const diaStr = expDia > 0 ? expDia.toFixed(2) : '';
+        const calculatedNet = item.is_repair
+          ? expGold
+          : Math.max(0, expGold - expDia * 0.2);
 
         return {
           job_bag_item_id: item.id,
           sku_reference: item.sku_reference,
-          ornament_type: item.ornament_type || 'N/A', 
-          category: category, 
-          barcode: `${prefix}-${currentSerial}`, // ✨ Perfectly sequenced barcode!
-          grossWeight: '',
+          ornament_type: item.ornament_type || 'N/A',
+          category,
+          barcode: `${prefix}-${currentSerial}`,
+          grossWeight: grossStr,
           stonePieces: '',
-          stoneWeight: '',
+          stoneWeight: diaStr,
           solitairePieces: '',
           solitaireWeight: '',
           meleePieces: '',
-          meleeWeight: '',
+          meleeWeight: diaStr, // Pre-filled so total_stone_weight_cts (solW + melW) saves accurately
           breakageWeight: '',
-          netWeight: '0',
-          lossWeight: '0', 
-          costMaking: '0',
+          netWeight: expGold > 0 ? calculatedNet.toFixed(3) : '0',
+          lossWeight: '0',
+          costMaking: expGold > 0 && !item.is_repair ? (calculatedNet * lr).toFixed(2) : '0',
           mrp: '',
           item_size: '',
           hsn_code: '',
           huid_code: '',
           item_remarks: '',
           metalColor: 'Yellow Gold',
-          diamondShape: defShape, 
-          diamondColor: defColor, 
-          diamondClarity: defClarity, 
-          sieve_size: defSieve, 
-          custom_order_id: item.custom_order_id || null, 
+          diamondShape: defShape,
+          diamondColor: defColor,
+          diamondClarity: defClarity,
+          sieve_size: defSieve,
+          custom_order_id: item.custom_order_id || null,
           is_sp_item: false,
           is_order_item: !!item.custom_order_id,
           custom_order_number: '',
-          repair_ticket_id: item.repair_ticket_id || null, 
-          is_repair: item.is_repair || false, 
+          repair_ticket_id: item.repair_ticket_id || null,
+          is_repair: item.is_repair || false,
           showCustomMetal: false,
           showCustomShape: false,
           showCustomColor: false,
@@ -404,8 +413,8 @@ useEffect(() => {
           showCustomSieve: false,
           imageFile: null,
           imagePreview: '',
-          isSelected: false 
-        }
+          isSelected: false,
+        };
       });
 
       // 4. IMPORTANT: You no longer need the "while (hasCollisions)" loop at all! 
