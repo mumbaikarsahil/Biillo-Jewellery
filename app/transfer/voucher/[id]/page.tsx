@@ -340,7 +340,7 @@ export default function TransferVoucher({ params }: { params: Promise<{ id: stri
             </div>
             <div className="flex flex-col">
               <div className="border-b border-black h-6 mb-1"></div>
-              <p className="text-[8px] font-black uppercase tracking-widest text-black">HO Security Audit</p>
+              <p className="text-[8px] font-black uppercase tracking-widest text-black">Delivery Assistant</p>
             </div>
             <div className="flex flex-col">
               <div className="border-b border-black h-6 mb-1"></div>

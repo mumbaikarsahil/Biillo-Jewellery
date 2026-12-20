@@ -168,13 +168,12 @@ export default function VoucherIncentivesPage() {
           .select("*")
           .eq("company_id", appUser.company_id)
           .maybeSingle(),
-        supabase
+          supabase
           .from("voucher_distributions")
-          .select("id, sales_executive_id, quantity, total_amount, payment_status, payment_received_at, created_at, voucher_distributors(distributor_name)")
+          .select("id, sales_executive_id, reference_person_id, incentive_profile_id, quantity, total_amount, payment_status, payment_received_at, created_at, voucher_distributors(distributor_name)")
           .eq("company_id", appUser.company_id)
           .eq("payment_status", "paid")
           .not("payment_received_at", "is", null)
-          .not("sales_executive_id", "is", null)
           .gte("payment_received_at", sixMonthsAgo),
         supabase
           .from("voucher_incentive_audit_logs")
@@ -243,22 +242,34 @@ export default function VoucherIncentivesPage() {
   }, [allUsers, enrollForm.user_id, buddySearchQuery]);
 
   // Compute live performance & incentives for every enrolled executive
+  const getMemberName = (row: any) => row?.user?.full_name || row?.full_name || "Unknown";
+
+  const matchesProfileDistribution = (dist: any, prof: any) => {
+    if (dist.incentive_profile_id && dist.incentive_profile_id === prof.id) return true;
+    if (prof.user_id && dist.sales_executive_id === prof.user_id) return true;
+    if (dist.reference_person_id && dist.reference_person_id === prof.id) return true;
+    return false;
+  };
+
+  // Compute live performance & incentives for every enrolled member (staff + intro agents)
   const evaluatedRows = useMemo(() => {
     const now = new Date();
     const monthStart = startOfMonth(now);
     const monthEnd = endOfMonth(now);
 
-    // First pass: calculate each executive's own window & evaluation
     const baseMap: Record<string, any> = {};
+    const userIdToProfileId: Record<string, string> = {};
 
     execProfiles.forEach((prof) => {
+      if (prof.user_id) userIdToProfileId[prof.user_id] = prof.id;
+
       const window =
         prof.current_level === "level_1_probation"
           ? getCalendarMonthWindow(prof.current_cycle_start || prof.joining_date)
           : { start: monthStart, end: monthEnd };
 
       const windowDists = paidDistributions.filter((d) => {
-        if (d.sales_executive_id !== prof.user_id) return false;
+        if (!matchesProfileDistribution(d, prof)) return false;
         const paidAt = new Date(d.payment_received_at);
         return paidAt >= window.start && paidAt <= window.end;
       });
@@ -266,7 +277,7 @@ export default function VoucherIncentivesPage() {
       const paidCount = windowDists.reduce((sum, d) => sum + (Number(d.quantity) || 0), 0);
       const evaluation = evaluateExecutiveIncentive(prof, paidCount, config, now);
 
-      baseMap[prof.user_id] = {
+      baseMap[prof.id] = {
         ...prof,
         window,
         windowDists,
@@ -277,11 +288,12 @@ export default function VoucherIncentivesPage() {
       };
     });
 
-    // Second pass: credit Buddy Trainer bonuses to their trainer's row
+    // Credit Buddy Trainer bonuses to their trainer's row
     Object.values(baseMap).forEach((row: any) => {
-      if (row.evaluation.buddyIncentive > 0 && row.buddy_trainer_id && baseMap[row.buddy_trainer_id]) {
-        baseMap[row.buddy_trainer_id].buddyBonusEarned += row.evaluation.buddyIncentive;
-        baseMap[row.buddy_trainer_id].traineesQualified.push(row.user?.full_name || "Trainee");
+      const trainerProfileId = row.buddy_trainer_id ? userIdToProfileId[row.buddy_trainer_id] : null;
+      if (row.evaluation.buddyIncentive > 0 && trainerProfileId && baseMap[trainerProfileId]) {
+        baseMap[trainerProfileId].buddyBonusEarned += row.evaluation.buddyIncentive;
+        baseMap[trainerProfileId].traineesQualified.push(getMemberName(row));
       }
     });
 
@@ -434,7 +446,7 @@ export default function VoucherIncentivesPage() {
       const end = endOfMonth(d);
       const count = paidDistributions
         .filter((dist) => {
-          if (dist.sales_executive_id !== reportProfile.user_id) return false;
+          if (!matchesProfileDistribution(dist, reportProfile)) return false;
           const paidAt = new Date(dist.payment_received_at);
           return paidAt >= start && paidAt <= end;
         })
@@ -535,16 +547,25 @@ export default function VoucherIncentivesPage() {
 
                       return (
                         <TableRow key={row.id} className={!row.is_eligible ? "opacity-50 bg-zinc-50" : "hover:bg-zinc-50/50"}>
-                          <TableCell>
+                         <TableCell>
                             <div className="font-semibold text-xs text-zinc-900 flex items-center gap-1.5">
-                              {row.user?.full_name || "Unknown"}
+                              {getMemberName(row)}
+                              {row.member_type === "intro_agent" && (
+                                <Badge variant="outline" className="text-[9px] px-1.5 py-0 bg-emerald-50 text-emerald-700 border-emerald-200">
+                                  Intro Agent
+                                </Badge>
+                              )}
                               {!row.is_eligible && (
                                 <Badge variant="destructive" className="text-[9px] px-1.5 py-0">
                                   Revoked
                                 </Badge>
                               )}
                             </div>
-                            <span className="text-[10px] text-zinc-400 uppercase">{row.user?.role}</span>
+                            <span className="text-[10px] text-zinc-400 uppercase">
+                              {row.member_type === "intro_agent"
+                                ? row.phone || "External Agent"
+                                : row.user?.role || "Staff"}
+                            </span>
                           </TableCell>
                           <TableCell className="text-xs font-mono text-zinc-600">
                             {format(new Date(row.joining_date), "dd MMM yyyy")}
@@ -976,7 +997,7 @@ export default function VoucherIncentivesPage() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base font-bold">
-              Manage: {editingProfile?.user?.full_name}
+              Manage: {getMemberName(editingProfile)}
             </DialogTitle>
             <DialogDescription className="text-xs">
               All changes are permanently recorded in the Audit Trail.
@@ -1095,7 +1116,7 @@ export default function VoucherIncentivesPage() {
                   <div>
                     <DialogTitle className="text-lg font-bold flex items-center gap-2">
                       <Award className="w-5 h-5 text-indigo-600" />
-                      {reportProfile.user?.full_name} — Performance Report Card
+                      {getMemberName(reportProfile)} — Performance Report Card
                     </DialogTitle>
                     <DialogDescription className="text-xs mt-1 flex items-center gap-3">
                       <span className="flex items-center gap-1">
