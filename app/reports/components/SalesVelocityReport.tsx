@@ -77,7 +77,10 @@ export function SalesVelocityReport() {
         .select(`
           id, invoice_number, created_at, final_total, payment_mode, warehouse_id, user_id,
           status, cancellation_reason, cancelled_at, subtotal, discount_amount,
-          customers(full_name, phone, pan_no),
+          customers(
+            full_name, phone, email, birth_date, anniversary_date,
+            city, address, pan_no, gstin, activity_timeline
+          ),
           profiles(full_name, role),
           invoice_items(
             inventory_items(item_category, purity_karat, barcode, gross_weight_g, net_weight_g, total_stone_weight_cts, huid_code)
@@ -181,12 +184,37 @@ export function SalesVelocityReport() {
   }, [data, showAnalytics, warehouses]);
 
 
-  // ✨ UPGRADED CSV EXPORT (Matches AccountsMasterPage)
+  const formatActivityTimeline = (timeline: any): string => {
+    if (!timeline) return '';
+    let list = timeline;
+    if (typeof timeline === 'string') {
+      try { list = JSON.parse(timeline); } catch { return timeline; }
+    }
+    if (!Array.isArray(list) || list.length === 0) return '';
+
+    return list
+      .map((entry: any) => {
+        if (typeof entry === 'string') return entry;
+        if (entry && typeof entry === 'object') {
+          const dateVal = entry.date || entry.timestamp || entry.created_at || entry.at || '';
+          const dateStr = dateVal ? String(dateVal).slice(0, 10) : '';
+          const typeStr = entry.type || entry.action || entry.event || entry.title || '';
+          const noteStr = entry.note || entry.notes || entry.description || entry.message || entry.details || '';
+          const parts = [dateStr, typeStr, noteStr].filter(Boolean);
+          return parts.length > 0 ? parts.join(' - ') : JSON.stringify(entry);
+        }
+        return String(entry);
+      })
+      .join(' | ');
+  };
+
   const downloadBlob = (headers: string[], rows: any[][], filename: string) => {
-    const csvContent = [
-      headers.join(","),
-      ...rows.map(row => row.map(cell => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(","))
-    ].join("\n");
+    const csvContent =
+      "\uFEFF" +
+      [
+        headers.join(","),
+        ...rows.map(row => row.map(cell => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(","))
+      ].join("\n");
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
@@ -196,7 +224,8 @@ export function SalesVelocityReport() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-  }
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const handleExport = () => {
     if (data.length === 0) {
@@ -205,27 +234,38 @@ export function SalesVelocityReport() {
     setExporting(true)
 
     const headers = [
-      "Date", "Invoice Number", "Status", "Branch", "Customer Name", "PAN No", 
+      "Date", "Invoice Number", "Status", "Branch",
+      "Customer Name", "Customer Phone", "Email", "DOB", "Anniversary Date",
+      "City", "Address", "PAN No", "GSTIN", "Activity Timeline",
       "Item Barcodes", "Item Categories", "Total Gross Wt (g)", "Total Net Wt (g)", "Total Stone Wt (cts)", "HUIDs",
-      "Billed By (Name)", "Billed By (Role)", 
+      "Billed By (Name)", "Billed By (Role)",
       "Subtotal", "Manual Discount", "Final Total", "Payment Mode", "Cancellation Reason"
     ];
 
     const csvRows = data.map(inv => {
-      const barcodes = inv.invoice_items?.map((i:any) => i.inventory_items?.barcode).filter(Boolean).join(', ') || '';
-      const categories = inv.invoice_items?.map((i:any) => i.inventory_items?.item_category).filter(Boolean).join(', ') || '';
-      const totalGross = inv.invoice_items?.reduce((sum:number, i:any) => sum + (Number(i.inventory_items?.gross_weight_g) || 0), 0) || 0;
-      const totalNet = inv.invoice_items?.reduce((sum:number, i:any) => sum + (Number(i.inventory_items?.net_weight_g) || 0), 0) || 0;
-      const totalStone = inv.invoice_items?.reduce((sum:number, i:any) => sum + (Number(i.inventory_items?.total_stone_weight_cts) || 0), 0) || 0;
-      const huids = inv.invoice_items?.map((i:any) => i.inventory_items?.huid_code).filter(Boolean).join(', ') || '';
+      const cust = Array.isArray(inv.customers) ? inv.customers[0] : inv.customers;
+      const barcodes = inv.invoice_items?.map((i: any) => i.inventory_items?.barcode).filter(Boolean).join(', ') || '';
+      const categories = inv.invoice_items?.map((i: any) => i.inventory_items?.item_category).filter(Boolean).join(', ') || '';
+      const totalGross = inv.invoice_items?.reduce((sum: number, i: any) => sum + (Number(i.inventory_items?.gross_weight_g) || 0), 0) || 0;
+      const totalNet = inv.invoice_items?.reduce((sum: number, i: any) => sum + (Number(i.inventory_items?.net_weight_g) || 0), 0) || 0;
+      const totalStone = inv.invoice_items?.reduce((sum: number, i: any) => sum + (Number(i.inventory_items?.total_stone_weight_cts) || 0), 0) || 0;
+      const huids = inv.invoice_items?.map((i: any) => i.inventory_items?.huid_code).filter(Boolean).join(', ') || '';
 
       return [
         format(new Date(inv.created_at), 'yyyy-MM-dd HH:mm:ss'),
         inv.invoice_number,
         inv.status || 'VALID',
         warehouses.find(w => w.id === inv.warehouse_id)?.name || 'Unknown',
-        inv.customers?.full_name || 'Walk-in',
-        inv.customers?.pan_no || '',
+        cust?.full_name || 'Walk-in',
+        cust?.phone || '',
+        cust?.email || '',
+        cust?.birth_date || '',
+        cust?.anniversary_date || '',
+        cust?.city || '',
+        cust?.address || '',
+        cust?.pan_no || '',
+        cust?.gstin || '',
+        formatActivityTimeline(cust?.activity_timeline),
         barcodes,
         categories,
         totalGross.toFixed(3),
@@ -247,6 +287,7 @@ export function SalesVelocityReport() {
     toast({ title: "Export Complete", description: "Sales Matrix downloaded securely." })
   }
 
+  
   return (
     <div className="space-y-4 animate-in fade-in duration-500">
       
