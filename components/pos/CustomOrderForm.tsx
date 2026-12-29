@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useState } from 'react'
-import { Hammer, X, Search, AlertCircle, CheckCircle2, Loader2, IndianRupee, Store, Box, Plus, Minus, Trash2, Link as LinkIcon } from 'lucide-react'
+import { Hammer, X, Search, AlertCircle, CheckCircle2, Loader2, IndianRupee, Store, Box, Plus, Minus, Trash2, Link as LinkIcon, Globe } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -11,7 +11,6 @@ import { supabase } from '@/lib/supabaseClient'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 
-// ✨ FIX: Updated categories list to match requirement
 const ORNAMENT_TYPES = [
   'LADIES RING', 'GENTS RING', 'BRACELET', 'TANMANIA', 
   'PENDANT', 'TOPS', 'NECKLACE', 'PENDANT WITH CHAIN', 'TANMANIA WITH CHAIN'
@@ -33,7 +32,6 @@ interface CustomOrderFormProps {
     expected_diamond_cts: string;
     estimated_value: string;
     advance_paid: string;
-    // ✨ NEW: Added size and delivery date fields to the state
     size: string; 
     delivery_date: string;
   }
@@ -79,12 +77,12 @@ export function CustomOrderForm({
     setDetails({ ...details, [e.target.name]: e.target.value })
   }
 
-  // ✨ FIX: Check if the category requires a compulsory size
   const requiresSize = details?.item_category === 'LADIES RING' || details?.item_category === 'GENTS RING';
 
   const handleSearchOrder = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!searchQuery.trim()) return
+    const cleanQuery = searchQuery.trim()
+    if (!cleanQuery) return
 
     setIsSearching(true)
     setSearchError('')
@@ -92,29 +90,79 @@ export function CustomOrderForm({
     setLinkBarcode('')
 
     try {
-      const { data: orderData, error: orderErr } = await supabase
+      // 1. Try Custom Orders first
+      const { data: orderData } = await supabase
         .from('custom_orders')
         .select('*')
-        .eq('order_number', searchQuery.trim())
-        .single()
+        .eq('order_number', cleanQuery)
+        .maybeSingle()
 
-      if (orderErr || !orderData) {
-        setSearchError('Order not found. Please check the receipt number.')
-        setIsSearching(false)
+      if (orderData) {
+        const { data: invData } = await supabase
+          .from('inventory_items')
+          .select('id, barcode, mrp, warehouse_id, status, net_weight_g, gross_weight_g, total_stone_weight_cts, item_category, metal_type, purity_karat')
+          .eq('custom_order_id', orderData.id)
+          .maybeSingle()
+
+        setFoundOrder({ 
+          ...orderData, 
+          source: 'custom',
+          inventory: invData || null 
+        })
         return
       }
 
-      const { data: invData } = await supabase
-        .from('inventory_items')
-        .select('id, barcode, mrp, warehouse_id, status, net_weight_g, gross_weight_g, total_stone_weight_cts, item_category, metal_type, purity_karat')
-        .eq('custom_order_id', orderData.id)
+      // 2. Fallback: Search E-Commerce Orders directly by order_number
+      const { data: ecomOrder } = await supabase
+        .from('ecommerce_orders')
+        .select(`
+          *,
+          customer:customers(id, full_name, phone),
+          items:ecommerce_order_items(
+            quantity,
+            total_price,
+            product:ecommerce_products(title, sku_reference)
+          )
+        `)
+        .eq('order_number', cleanQuery)
         .maybeSingle()
 
-      setFoundOrder({ 
-        ...orderData, 
-        inventory: invData || null 
-      })
+      if (!ecomOrder) {
+        setSearchError('Order not found in Custom Orders or E-Commerce Orders. Please check the number.')
+        return
+      }
 
+      let invData = null
+      if (ecomOrder.linked_inventory_item_id) {
+        const { data } = await supabase
+          .from('inventory_items')
+          .select('id, barcode, mrp, warehouse_id, status, net_weight_g, gross_weight_g, total_stone_weight_cts, item_category, metal_type, purity_karat')
+          .eq('id', ecomOrder.linked_inventory_item_id)
+          .maybeSingle()
+        invData = data || null
+      } else if (ecomOrder.linked_custom_order_id) {
+        const { data } = await supabase
+          .from('inventory_items')
+          .select('id, barcode, mrp, warehouse_id, status, net_weight_g, gross_weight_g, total_stone_weight_cts, item_category, metal_type, purity_karat')
+          .eq('custom_order_id', ecomOrder.linked_custom_order_id)
+          .maybeSingle()
+        invData = data || null
+      }
+
+      const firstItem = ecomOrder.items?.[0]?.product
+      setFoundOrder({
+        id: ecomOrder.linked_custom_order_id || ecomOrder.id,
+        ecommerce_order_id: ecomOrder.id,
+        order_number: ecomOrder.order_number,
+        design_reference: firstItem?.sku_reference || 'E-COMMERCE',
+        item_category: firstItem?.title || 'Online Order',
+        advance_paid: Number(ecomOrder.total_amount || ecomOrder.final_total || 0),
+        voucher_amount: Number(ecomOrder.discount_amount || 0),
+        customer_name: ecomOrder.customer?.full_name || ecomOrder.customer_name || 'Online Guest',
+        customer_phone: ecomOrder.customer?.phone || ecomOrder.customer_phone || '',
+        source: 'ecommerce',
+        inventory: invData,
+      })
     } catch (err: any) {
       setSearchError('An error occurred while fetching the order.')
     } finally {
@@ -139,21 +187,28 @@ export function CustomOrderForm({
         return
       }
 
-      if (invData.status !== 'in_stock') {
+      if (invData.status !== 'in_stock' && invData.status !== 'reserved') {
         toast.error(`Cannot link this item. Current status is '${invData.status.replace('_', ' ')}'.`)
         setIsLinking(false)
         return
       }
 
-      const { error: updateErr } = await supabase
-        .from('inventory_items')
-        .update({ custom_order_id: foundOrder.id })
-        .eq('id', invData.id)
-
-      if (updateErr) throw updateErr
+      if (foundOrder.source === 'ecommerce' && foundOrder.ecommerce_order_id) {
+        const { error: ecomErr } = await supabase
+          .from('ecommerce_orders')
+          .update({ linked_inventory_item_id: invData.id })
+          .eq('id', foundOrder.ecommerce_order_id)
+        if (ecomErr) throw ecomErr
+      } else {
+        const { error: updateErr } = await supabase
+          .from('inventory_items')
+          .update({ custom_order_id: foundOrder.id })
+          .eq('id', invData.id)
+        if (updateErr) throw updateErr
+      }
 
       setFoundOrder({ ...foundOrder, inventory: invData })
-      toast.success("Store item successfully linked to Custom Order!")
+      toast.success("Store item successfully linked to order!")
       setLinkBarcode('')
 
     } catch (err: any) {
@@ -165,18 +220,24 @@ export function CustomOrderForm({
 
   const handleUnlinkItem = async () => {
     if (!foundOrder?.inventory?.id) return
-    
     if (!confirm("Are you sure you want to unlink this item? It will be removed from this order.")) return;
 
     setIsUnlinking(true)
 
     try {
-      const { error } = await supabase
-        .from('inventory_items')
-        .update({ custom_order_id: null })
-        .eq('id', foundOrder.inventory.id)
-
-      if (error) throw error
+      if (foundOrder.source === 'ecommerce' && foundOrder.ecommerce_order_id) {
+        const { error } = await supabase
+          .from('ecommerce_orders')
+          .update({ linked_inventory_item_id: null })
+          .eq('id', foundOrder.ecommerce_order_id)
+        if (error) throw error
+      } else {
+        const { error } = await supabase
+          .from('inventory_items')
+          .update({ custom_order_id: null })
+          .eq('id', foundOrder.inventory.id)
+        if (error) throw error
+      }
 
       setFoundOrder({ ...foundOrder, inventory: null })
       toast.success("Item unlinked successfully. You can now link a different item.")
@@ -292,7 +353,7 @@ export function CustomOrderForm({
               </div>
             </div>
 
-            {/* ✨ NEW: SIZE AND DELIVERY DATE FIELDS */}
+            {/* SIZE AND DELIVERY DATE FIELDS */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-slate-100 pt-4">
               <div className="space-y-1.5">
                 <div className="flex justify-between items-center">
@@ -449,7 +510,7 @@ export function CustomOrderForm({
               <div className="relative flex-1">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                 <Input 
-                  placeholder="Scan or enter Receipt No. (e.g. ORD-9182)"
+                  placeholder="Enter Custom or E-Commerce Order # (e.g. ORD-9182)"
                   className="pl-9 h-10 border-slate-300 font-mono text-sm focus-visible:ring-[#881798]"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -469,16 +530,37 @@ export function CustomOrderForm({
 
             {foundOrder && (
               <div className="bg-slate-50 border border-slate-200 rounded-xl overflow-hidden">
-                <div className="p-3 border-b border-slate-200 bg-white flex justify-between items-start">
+                <div className="p-3 border-b border-slate-200 bg-white flex justify-between items-start gap-2">
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900 font-mono">{foundOrder.order_number}</h3>
-                    <p className="text-[10px] text-slate-500 font-medium mt-0.5 uppercase tracking-widest">{foundOrder.design_reference} • {foundOrder.item_category}</p>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-slate-900 font-mono">{foundOrder.order_number}</h3>
+                      {foundOrder.source === 'ecommerce' && (
+                        <Badge className="bg-indigo-50 text-indigo-700 border-indigo-200 text-[9px] py-0 flex items-center gap-1">
+                          <Globe className="w-2.5 h-2.5" /> E-Commerce
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-slate-500 font-medium mt-0.5 uppercase tracking-widest">
+                      {foundOrder.design_reference} • {foundOrder.item_category}
+                    </p>
+                    {foundOrder.customer_name && (
+                      <p className="text-[10px] text-slate-600 mt-0.5">
+                        {foundOrder.customer_name} {foundOrder.customer_phone ? `• ${foundOrder.customer_phone}` : ''}
+                      </p>
+                    )}
                   </div>
-                  {foundOrder.inventory ? (
-                    <Badge className="bg-emerald-100 text-emerald-700 border-emerald-200 text-[10px] py-0">Manufactured</Badge>
-                  ) : (
-                    <Badge className="bg-amber-100 text-amber-700 border-amber-200 text-[10px] py-0">In Production</Badge>
-                  )}
+                  <div className="flex flex-col items-end gap-1">
+                    {foundOrder.inventory ? (
+                      <Badge className="bg-emerald-100 text-emerald-700 border-emerald-200 text-[10px] py-0">Ready to Bill</Badge>
+                    ) : (
+                      <Badge className="bg-amber-100 text-amber-700 border-amber-200 text-[10px] py-0">Needs Product Link</Badge>
+                    )}
+                    {Number(foundOrder.advance_paid || 0) > 0 && (
+                      <span className="text-[10px] font-bold text-emerald-700">
+                        Paid: ₹{Number(foundOrder.advance_paid).toLocaleString('en-IN')}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="p-4 space-y-3">
@@ -486,16 +568,21 @@ export function CustomOrderForm({
                     <div className="space-y-4">
                       <div className="text-center py-4 border-b border-slate-200/60">
                         <Hammer className="h-8 w-8 text-slate-300 mx-auto mb-2" />
-                        <p className="text-xs font-semibold text-slate-700">Item is still at the factory.</p>
-                        <p className="text-[10px] text-slate-500 mt-1">This order has not been received into inventory yet.</p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {foundOrder.source === 'ecommerce'
+                            ? 'No inventory item linked to this online order yet.'
+                            : 'Item is still at the factory.'}
+                        </p>
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Scan an existing store tag below to link it and process the final GST invoice.
+                        </p>
                       </div>
 
-                      {/* Fulfill with existing store stock */}
                       <div className="bg-purple-50/50 p-4 rounded-xl border border-purple-100">
                         <Label className="text-[11px] font-bold text-purple-900 uppercase tracking-widest flex items-center gap-1.5 mb-1.5">
                           <LinkIcon className="w-3.5 h-3.5" /> Fulfill from Store Stock
                         </Label>
-                        <p className="text-[10px] text-purple-700/80 mb-3">If the customer chose an existing item instead, scan its tag to link it permanently.</p>
+                        <p className="text-[10px] text-purple-700/80 mb-3">Scan the product tag number to link it permanently to this order.</p>
                         <div className="flex gap-2">
                           <Input 
                             placeholder="Scan Tag No." 
@@ -515,7 +602,6 @@ export function CustomOrderForm({
                     </div>
                   ) : (
                     <>
-                      {/* Location Check */}
                       <div className="flex items-center gap-3 p-2.5 rounded-lg border bg-white border-slate-200">
                         <Store className="h-4 w-4 text-slate-400" />
                         <div className="flex-1">
@@ -541,10 +627,9 @@ export function CustomOrderForm({
                               barcode: foundOrder.inventory.barcode,
                               mrp: foundOrder.inventory.mrp,
                               advance_paid: foundOrder.advance_paid,
-                              
-                              voucher_discount_locked: foundOrder.voucher_amount, 
-                              
-                              custom_order_id: foundOrder.id,
+                              voucher_discount_locked: foundOrder.voucher_amount,
+                              custom_order_id: foundOrder.source === 'custom' ? foundOrder.id : null,
+                              ecommerce_order_id: foundOrder.ecommerce_order_id || null,
                               net_weight_g: foundOrder.inventory.net_weight_g,
                               gross_weight_g: foundOrder.inventory.gross_weight_g,
                               total_stone_weight_cts: foundOrder.inventory.total_stone_weight_cts,

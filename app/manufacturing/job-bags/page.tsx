@@ -119,6 +119,24 @@ export default function JobBagPage() {
     issue_date: new Date().toISOString().split('T')[0], expected_return_date: ""
   });
 
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [customCategoryInput, setCustomCategoryInput] = useState("");
+
+  const toggleCategory = (cat: string) => {
+    setSelectedCategories((prev) =>
+      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
+    );
+  };
+
+  const addCustomCategory = () => {
+    const val = customCategoryInput.trim().toUpperCase();
+    if (!val) return;
+    if (!selectedCategories.includes(val)) {
+      setSelectedCategories((prev) => [...prev, val]);
+    }
+    setCustomCategoryInput("");
+  };
+
   // Debounce search input (300ms) so typing doesn't spam Supabase
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
@@ -386,13 +404,17 @@ export default function JobBagPage() {
   const handleOpenSheet = (open: boolean) => {
     setIsOpen(open);
     if (open && !form.job_bag_number) generateJobRef();
-    if (!open) setPendingLink(null); 
+    if (!open) {
+      setPendingLink(null);
+      setSelectedCategories([]);
+      setCustomCategoryInput("");
+    }
   };
-
   async function handleCreate() {
     if (!appUser) return;
-    if (!form.job_bag_number || !form.karigar_id || !form.product_category) {
-      return toast.error("Please fill in the Job Ref, Category, and Karigar.");
+    const categoryString = selectedCategories.join(", ");
+    if (!form.job_bag_number || !form.karigar_id || !categoryString) {
+      return toast.error("Please fill in the Job Ref, at least one Category, and Karigar.");
     }
 
     setIsCreating(true);
@@ -400,7 +422,7 @@ export default function JobBagPage() {
       const { data, error } = await supabase.rpc("create_job_bag", {
         p_company_id: appUser.company_id,
         p_job_bag_number: form.job_bag_number,
-        p_product_category: form.product_category,
+        p_product_category: categoryString,
         p_design_code: form.design_code || 'N/A',
         p_gold_expected_weight_g: Number(form.gold_expected_weight_g) || 0,
         p_diamond_expected_weight_cts: Number(form.diamond_expected_weight_cts) || 0,
@@ -409,8 +431,7 @@ export default function JobBagPage() {
         p_expected_return_date: form.expected_return_date || null,
         p_created_by: appUser.user_id
       });
-
-      if (error) throw error;
+      // ... rest unchanged      if (error) throw error;
       toast.success("Job Bag Created Successfully");
       
       let url = `/manufacturing/job-bags/${data}`;
@@ -457,7 +478,15 @@ export default function JobBagPage() {
           setIsRestocksModalOpen(false);
         }
 
-        if (category && !STANDARD_CATEGORIES.includes(category)) setShowCustomCategory(true);
+        if (category) {
+          const parsed = category
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          setSelectedCategories(parsed);
+        } else {
+          setSelectedCategories([]);
+        }
         if (designCode && !STANDARD_DESIGNS.includes(designCode)) setShowCustomDesign(true);
 
         setForm(prev => ({
@@ -551,7 +580,21 @@ export default function JobBagPage() {
                      </div>
                   </TableCell>
                   <TableCell className="px-4">
-                     <div className="text-[13px] font-bold text-gray-900">{job.product_category}</div>
+                  <div className="flex flex-wrap gap-1">
+  {(job.product_category || "N/A")
+    .split(",")
+    .map((cat: string) => cat.trim())
+    .filter(Boolean)
+    .map((cat: string) => (
+      <Badge
+        key={cat}
+        variant="outline"
+        className="text-[10px] font-bold bg-gray-50 text-gray-800 border-gray-200 px-1.5 py-0"
+      >
+        {cat}
+      </Badge>
+    ))}
+</div>
                      <div className="text-[10px] text-gray-500 font-medium uppercase tracking-widest mt-0.5">SKU: {job.design_code}</div>
                   </TableCell>
                   <TableCell className="px-4">
@@ -772,48 +815,103 @@ export default function JobBagPage() {
                     <Input className="h-10 text-sm font-mono font-bold border-gray-200/60 bg-gray-50 rounded-xl" value={form.job_bag_number} onChange={(e) => setForm({ ...form, job_bag_number: e.target.value })} />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="space-y-2">
-                      <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Item Category</Label>
-                      {!showCustomCategory ? (
-                         <Select value={form.product_category} onValueChange={(v) => {
-                           if (v === 'Other') { setShowCustomCategory(true); setForm({ ...form, product_category: '' }); }
-                           else { setForm({ ...form, product_category: v }); }
-                         }}>
-                           <SelectTrigger className="h-10 rounded-xl border-gray-200/60 bg-gray-50 text-sm"><SelectValue placeholder="Select..." /></SelectTrigger>
-                           <SelectContent className="rounded-xl p-1">
-                             {STANDARD_CATEGORIES.map(c => <SelectItem key={c} value={c} className="py-2 text-sm">{c}</SelectItem>)}
-                             <SelectItem value="Other" className="py-2 text-sm font-bold text-blue-600">Other (Type)</SelectItem>
-                           </SelectContent>
-                         </Select>
-                      ) : (
-                         <div className="flex gap-1.5 h-10">
-                           <Input className="h-10 text-sm border-blue-200 rounded-xl" placeholder="Custom..." value={form.product_category} onChange={(e) => setForm({ ...form, product_category: e.target.value })} />
-                           <Button type="button" className="h-10 w-10 shrink-0 bg-blue-600 text-white rounded-xl" size="icon" onClick={() => setShowCustomCategory(false)}><Check className="h-4 w-4" /></Button>
-                         </div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">
+                        Item Categories (Select 1 or more) *
+                      </Label>
+                      {selectedCategories.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCategories([])}
+                          className="text-[10px] font-bold text-red-500 hover:text-red-700"
+                        >
+                          Clear ({selectedCategories.length})
+                        </button>
                       )}
                     </div>
 
-                    <div className="space-y-2">
-                      <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Design ID</Label>
-                      {!showCustomDesign ? (
-                         <Select value={form.design_code} onValueChange={(v) => {
-                           if (v === 'Other') { setShowCustomDesign(true); setForm({ ...form, design_code: '' }); }
-                           else { setForm({ ...form, design_code: v }); }
-                         }}>
-                           <SelectTrigger className="h-10 rounded-xl border-gray-200/60 bg-gray-50 text-sm"><SelectValue placeholder="Design..." /></SelectTrigger>
-                           <SelectContent className="rounded-xl p-1">
-                             {STANDARD_DESIGNS.map(d => <SelectItem key={d} value={d} className="py-2 text-sm">{d}</SelectItem>)}
-                             <SelectItem value="Other" className="py-2 text-sm font-bold text-blue-600">Other / Custom</SelectItem>
-                           </SelectContent>
-                         </Select>
-                      ) : (
-                         <div className="flex gap-1.5 h-10">
-                           <Input className="h-10 text-sm font-mono border-blue-200 rounded-xl" placeholder="Custom ID..." value={form.design_code} onChange={(e) => setForm({ ...form, design_code: e.target.value })} />
-                           <Button variant="outline" size="icon" className="h-10 w-10 shrink-0 rounded-xl" onClick={() => setShowCustomDesign(false)}><ArrowLeft className="h-4 w-4" /></Button>
-                         </div>
-                      )}
+                    <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl bg-gray-50 border border-gray-200/60">
+                      {STANDARD_CATEGORIES.map((c) => {
+                        const isSelected = selectedCategories.includes(c);
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => toggleCategory(c)}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-all ${
+                              isSelected
+                                ? "bg-gray-900 text-white border-gray-900 shadow-sm"
+                                : "bg-white text-gray-600 border-gray-200 hover:border-gray-400"
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3 h-3 inline mr-1 -mt-0.5" />}
+                            {c}
+                          </button>
+                        );
+                      })}
                     </div>
+
+                    <div className="flex gap-1.5">
+                      <Input
+                        className="h-9 text-xs bg-white border-gray-200 rounded-xl"
+                        placeholder="Add custom category (e.g. MANGALSUTRA)..."
+                        value={customCategoryInput}
+                        onChange={(e) => setCustomCategoryInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addCustomCategory();
+                          }
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 px-3 rounded-xl text-xs font-bold shrink-0"
+                        onClick={addCustomCategory}
+                      >
+                        <Plus className="w-3.5 h-3.5 mr-1" /> Add
+                      </Button>
+                    </div>
+
+                    {selectedCategories.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-1">
+                        {selectedCategories.map((cat) => (
+                          <Badge
+                            key={cat}
+                            variant="secondary"
+                            className="bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-bold px-2 py-0.5 cursor-pointer"
+                            onClick={() => toggleCategory(cat)}
+                            title="Click to remove"
+                          >
+                            {cat} ×
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Design ID</Label>
+                    {!showCustomDesign ? (
+                      <Select value={form.design_code} onValueChange={(v) => {
+                        if (v === 'Other') { setShowCustomDesign(true); setForm({ ...form, design_code: '' }); }
+                        else { setForm({ ...form, design_code: v }); }
+                      }}>
+                        <SelectTrigger className="h-10 rounded-xl border-gray-200/60 bg-gray-50 text-sm"><SelectValue placeholder="Design..." /></SelectTrigger>
+                        <SelectContent className="rounded-xl p-1">
+                          {STANDARD_DESIGNS.map(d => <SelectItem key={d} value={d} className="py-2 text-sm">{d}</SelectItem>)}
+                          <SelectItem value="Other" className="py-2 text-sm font-bold text-blue-600">Other / Custom</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <div className="flex gap-1.5 h-10">
+                        <Input className="h-10 text-sm font-mono border-blue-200 rounded-xl" placeholder="Custom ID..." value={form.design_code} onChange={(e) => setForm({ ...form, design_code: e.target.value })} />
+                        <Button variant="outline" size="icon" className="h-10 w-10 shrink-0 rounded-xl" onClick={() => setShowCustomDesign(false)}><ArrowLeft className="h-4 w-4" /></Button>
+                      </div>
+                    )}
                   </div>
 
                   <Separator className="bg-gray-100" />

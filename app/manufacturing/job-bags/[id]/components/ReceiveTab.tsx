@@ -310,6 +310,8 @@ useEffect(() => {
         .select(`
           id, sku_reference, ornament_type, status, custom_order_id, repair_ticket_id, is_repair,
           expected_gold_weight_g, expected_diamond_weight_cts,
+          gold_karat, diamond_pieces, is_solitaire, solitaire_pieces,
+          diamond_clarity, diamond_shape, diamond_color, sieve_size,
           job_bags ( product_category )
         `)
         .eq('job_bag_id', jobId)
@@ -373,6 +375,20 @@ useEffect(() => {
           ? expGold
           : Math.max(0, expGold - expDia * 0.2);
 
+          const totalDiaPcs = item.diamond_pieces != null ? String(item.diamond_pieces) : '';
+          const solPcs = item.is_solitaire && item.solitaire_pieces != null
+            ? String(item.solitaire_pieces)
+            : '';
+          const parsedTotalPcs = parseInt(totalDiaPcs, 10) || 0;
+          const parsedSolPcs = parseInt(solPcs, 10) || 0;
+          const meleePcs = totalDiaPcs !== ''
+            ? String(Math.max(0, parsedTotalPcs - parsedSolPcs))
+            : '';
+  
+          const itemShape = item.diamond_shape || defShape;
+          const itemColor = item.diamond_color || defColor;
+          const itemClarity = item.diamond_clarity || defClarity;
+          const itemSieve = item.sieve_size || defSieve;
         return {
           job_bag_item_id: item.id,
           sku_reference: item.sku_reference,
@@ -380,12 +396,12 @@ useEffect(() => {
           category,
           barcode: `${prefix}-${currentSerial}`,
           grossWeight: grossStr,
-          stonePieces: '',
+          stonePieces: totalDiaPcs,
           stoneWeight: diaStr,
-          solitairePieces: '',
+          solitairePieces: solPcs,
           solitaireWeight: '',
-          meleePieces: '',
-          meleeWeight: diaStr, // Pre-filled so total_stone_weight_cts (solW + melW) saves accurately
+          meleePieces: meleePcs,
+          meleeWeight: diaStr,
           breakageWeight: '',
           netWeight: expGold > 0 ? calculatedNet.toFixed(3) : '0',
           lossWeight: '0',
@@ -394,12 +410,12 @@ useEffect(() => {
           item_size: '',
           hsn_code: '',
           huid_code: '',
-          item_remarks: '',
+          item_remarks: item.gold_karat ? `Issued Karat: ${item.gold_karat}` : '',
           metalColor: 'Yellow Gold',
-          diamondShape: defShape,
-          diamondColor: defColor,
-          diamondClarity: defClarity,
-          sieve_size: defSieve,
+          diamondShape: itemShape,
+          diamondColor: itemColor,
+          diamondClarity: itemClarity,
+          sieve_size: itemSieve,
           custom_order_id: item.custom_order_id || null,
           is_sp_item: false,
           is_order_item: !!item.custom_order_id,
@@ -426,7 +442,7 @@ useEffect(() => {
     } finally {
       setIsLoading(false)
     }
-  }, [jobId])
+  }, [jobId, companyId])
 
   useEffect(() => { loadJobBagItems() }, [loadJobBagItems])
 
