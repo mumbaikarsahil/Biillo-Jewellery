@@ -142,22 +142,30 @@ export default function ReceiveStockPage() {
       }))
     }
 
-    // ✨ NEW: Map bulk items (gifting and packaging) from the JSON field
+    // Map bulk items (gifting, packaging, buyback, exchange) from the JSON field
     if (data.bulk_items && Array.isArray(data.bulk_items)) {
       data.bulk_items.forEach((bulkItem: any) => {
+        const isBuyback = bulkItem._type === 'buyback';
+        const isExchange = bulkItem._type === 'exchange';
+        const isConsumable = bulkItem._type === 'gifting' || bulkItem._type === 'packaging';
         normalizedItems.push({
-          id: bulkItem.id, // Using the same ID string from source to represent this line item
-          _type: bulkItem._type, // 'gifting' or 'packaging'
+          id: bulkItem.id,
+          _type: bulkItem._type,
           item_name: bulkItem.item_name,
           barcode: bulkItem.item_name,
-          category: bulkItem._type === 'gifting' ? 'Promotional Gift' : 'Store Packaging',
+          category: isBuyback
+            ? 'Buyback (Pending Triage)'
+            : isExchange
+              ? 'Exchange (Pending Triage)'
+              : bulkItem._type === 'gifting'
+                ? 'Promotional Gift'
+                : 'Store Packaging',
           weight: bulkItem.quantity,
-          weightLabel: 'Units',
+          weightLabel: isConsumable ? 'Units' : 'g',
           originalData: bulkItem
         });
       });
     }
-
     data.normalizedItems = normalizedItems
     setTransferData(data)
 
@@ -241,7 +249,12 @@ export default function ReceiveStockPage() {
 
       transferData.normalizedItems.forEach((item: any) => {
         if (tickedItems.has(item.id)) {
-          if (item._type === 'gifting' || item._type === 'packaging') {
+          if (
+            item._type === 'gifting' ||
+            item._type === 'packaging' ||
+            item._type === 'buyback' ||
+            item._type === 'exchange'
+          ) {
             successBulkItems.push(item)
           } else {
             successIds.push(item.id)
@@ -284,9 +297,29 @@ export default function ReceiveStockPage() {
       // ✨ NEW: 1.5 Process Successfully Received Bulk Items (Gifts & Packaging)
       if (successBulkItems.length > 0) {
         for (const bulk of successBulkItems) {
+          if (bulk._type === 'buyback') {
+            const { error: bbErr } = await supabase
+              .from('buybacks')
+              .update({
+                warehouse_id: transferData.to_warehouse_id,
+                status: 'received_at_ho',
+              })
+              .eq('id', bulk.id)
+            if (bbErr) throw new Error(`Failed to move buyback ${bulk.item_name}: ${bbErr.message}`)
+            continue
+          }
+
+          if (bulk._type === 'exchange') {
+            const { error: exErr } = await supabase
+              .from('exchange_ledger')
+              .update({ warehouse_id: transferData.to_warehouse_id })
+              .eq('id', bulk.id)
+            if (exErr) throw new Error(`Failed to move exchange ${bulk.item_name}: ${exErr.message}`)
+            continue
+          }
+
           const tableName = bulk._type === 'gifting' ? 'gifting_inventory' : 'packaging_inventory';
-          
-          // Check if the destination warehouse already has this item
+
           const { data: existing } = await supabase.from(tableName)
             .select('id, stock_count')
             .eq('company_id', appUser?.company_id)
@@ -295,13 +328,11 @@ export default function ReceiveStockPage() {
             .maybeSingle();
 
           if (existing) {
-            // Update existing stock
             const { error: updErr } = await supabase.from(tableName)
               .update({ stock_count: existing.stock_count + bulk.weight, last_updated: new Date().toISOString() })
               .eq('id', existing.id);
             if (updErr) throw new Error(`Failed to ingest ${bulk.item_name}`);
           } else {
-            // Insert new stock record for this warehouse
             const insertPayload: any = {
               company_id: appUser?.company_id,
               warehouse_id: transferData.to_warehouse_id,

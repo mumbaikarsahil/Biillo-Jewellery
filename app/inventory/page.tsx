@@ -675,8 +675,11 @@ export default function InventoryPage() {
 
         combined = (data || []).map((ex: any) => {
           const inv = Array.isArray(ex.inventory_items) ? ex.inventory_items[0] : ex.inventory_items;
+          const resolvedWarehouseId =
+            inv?.warehouse_id || ex.warehouse_id || (selectedLocation !== 'ALL' ? selectedLocation : '');
           return {
             id: inv?.id || ex.id,
+            _hasInventoryRow: !!inv?.id,
             _rowKey: `ex-${ex.id}`,
             _type: 'inventory' as const,
             barcode: ex.barcode || inv?.barcode || `EX-${ex.id.slice(0, 6).toUpperCase()}`,
@@ -698,7 +701,7 @@ export default function InventoryPage() {
             color_stone_pieces: 0,
             mrp: Number(ex.exchange_value || 0),
             status: inv?.status || 'in_vault',
-            warehouse_id: inv?.warehouse_id || ex.warehouse_id,
+            warehouse_id: resolvedWarehouseId,
             is_exchanged: true,
             is_custom_order: false,
             is_repair_ticket: false,
@@ -764,8 +767,11 @@ export default function InventoryPage() {
           if (linked.length > 0) {
             return linked.map((bi: any) => {
               const inv = Array.isArray(bi.inventory_items) ? bi.inventory_items[0] : bi.inventory_items;
+              const resolvedWarehouseId =
+                inv?.warehouse_id || bb.warehouse_id || (selectedLocation !== 'ALL' ? selectedLocation : '');
               return {
                 id: inv?.id || bi.id,
+                _hasInventoryRow: !!inv?.id,
                 _rowKey: `bb-item-${bi.id}`,
                 _type: 'inventory' as const,
                 barcode: bi.barcode || inv?.barcode || bb.reference_invoice_number || `BB-${bb.id.slice(0, 6).toUpperCase()}`,
@@ -787,7 +793,7 @@ export default function InventoryPage() {
                 color_stone_pieces: 0,
                 mrp: Number(bb.net_refund || bb.gross_value || 0),
                 status: inv?.status || bb.status || 'received',
-                warehouse_id: inv?.warehouse_id || bb.warehouse_id,
+                warehouse_id: resolvedWarehouseId,
                 is_exchanged: false,
                 is_custom_order: false,
                 is_repair_ticket: false,
@@ -821,6 +827,7 @@ export default function InventoryPage() {
 
           return [{
             id: bb.id,
+            _hasInventoryRow: false,
             _rowKey: `bb-${bb.id}`,
             _type: 'inventory' as const,
             barcode: bb.reference_invoice_number || `BB-${bb.id.slice(0, 6).toUpperCase()}`,
@@ -842,7 +849,7 @@ export default function InventoryPage() {
             color_stone_pieces: 0,
             mrp: Number(bb.net_refund || bb.gross_value || 0),
             status: bb.status || 'received',
-            warehouse_id: bb.warehouse_id,
+            warehouse_id: bb.warehouse_id || (selectedLocation !== 'ALL' ? selectedLocation : ''),
             is_exchanged: false,
             is_custom_order: false,
             is_repair_ticket: false,
@@ -1850,16 +1857,28 @@ export default function InventoryPage() {
     }
   }
 
-  const handleSingleTransfer = (item: InventoryItem) => router.push(`/transfer/new?ids=${item.id}&from=${item.warehouse_id}`)
+  const handleSingleTransfer = (item: any) => {
+    const fromId = item.warehouse_id || (selectedLocation !== 'ALL' ? selectedLocation : '');
+    if (!fromId) {
+      return toast.error("Source branch is missing for this item. Please select a branch first.");
+    }
+    router.push(`/transfer/new?ids=${item.id}&from=${fromId}`);
+  };
   
   const handleBulkTransfer = () => {
-    if (selectedIds.length === 0) return
-    const whIds = new Set(selectedIds.map(id => itemCache[id]?.warehouse_id).filter(Boolean))
-    if (whIds.size > 1) return toast.error("Items must be from same warehouse.")
-    router.push(`/transfer/new?ids=${selectedIds.join(',')}&from=${Array.from(whIds)[0]}`)
-  }
-
-  if (!appUser) return null
+    if (selectedIds.length === 0) return;
+  
+    const selectedItems = selectedIds.map(id => itemCache[id]).filter(Boolean);
+    const whIds = new Set(
+      selectedItems
+        .map(i => i.warehouse_id || (selectedLocation !== 'ALL' ? selectedLocation : ''))
+        .filter(Boolean)
+    );
+    if (whIds.size === 0) return toast.error("Source branch is missing for selected items.");
+    if (whIds.size > 1) return toast.error("Items must be from the same warehouse.");
+  
+    router.push(`/transfer/new?ids=${selectedIds.join(',')}&from=${Array.from(whIds)[0]}`);
+  };
 
   const PaginationFooter = () => {
     const totalCurrentCount = counts[activeTab as keyof typeof counts] || 0;

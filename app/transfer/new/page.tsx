@@ -34,6 +34,7 @@ export default function NewTransferPage() {
   const itemIds = rawItemIds ? rawItemIds.split(',') : [];
   const repairIds = rawRepairIds ? rawRepairIds.split(',') : [];
   const activeIds = transferType === 'repair' ? repairIds : itemIds;
+  const fromParam = searchParams.get('from') || '';
   
   const [items, setItems] = useState<any[]>([])
   const [warehouses, setWarehouses] = useState<any[]>([])
@@ -63,11 +64,45 @@ export default function NewTransferPage() {
            const { data: gift } = await supabase.from('gifting_inventory').select('*').in('id', activeIds);
            const { data: pack } = await supabase.from('packaging_inventory').select('*').in('id', activeIds);
            
-           const mappedItm = (itm || []).map(i => ({ ...i, _type: 'inventory' }));
-           const mappedGift = (gift || []).map(g => ({ ...g, _type: 'gifting', transfer_qty: 1 }));
-           const mappedPack = (pack || []).map(p => ({ ...p, _type: 'packaging', transfer_qty: 1 }));
+           const foundIds = new Set([
+            ...(itm || []).map((r: any) => r.id),
+            ...(gift || []).map((r: any) => r.id),
+            ...(pack || []).map((r: any) => r.id),
+          ]);
+          const missingIds = activeIds.filter((id) => !foundIds.has(id));
 
-           setItems([...mappedItm, ...mappedGift, ...mappedPack]);
+          let mappedBuybacks: any[] = [];
+          let mappedExchanges: any[] = [];
+
+          if (missingIds.length > 0) {
+            const [{ data: bb }, { data: ex }] = await Promise.all([
+              supabase.from('buybacks').select('*').in('id', missingIds),
+              supabase.from('exchange_ledger').select('*').in('id', missingIds),
+            ]);
+
+            mappedBuybacks = (bb || []).map((row: any) => ({
+              ...row,
+              _type: 'buyback',
+              barcode: row.reference_invoice_number || `BB-${String(row.id).slice(0, 6).toUpperCase()}`,
+              net_weight_g: row.net_weight_g ?? row.gross_weight_g ?? 0,
+              warehouse_id: row.warehouse_id || fromParam,
+            }));
+
+            mappedExchanges = (ex || []).map((row: any) => ({
+              ...row,
+              _type: 'exchange',
+              barcode: row.barcode || `EX-${String(row.id).slice(0, 6).toUpperCase()}`,
+              item_category: 'Exchanged Item',
+              net_weight_g: 0,
+              warehouse_id: row.warehouse_id || fromParam,
+            }));
+          }
+
+          const mappedItm = (itm || []).map(i => ({ ...i, _type: 'inventory' }));
+          const mappedGift = (gift || []).map(g => ({ ...g, _type: 'gifting', transfer_qty: 1 }));
+          const mappedPack = (pack || []).map(p => ({ ...p, _type: 'packaging', transfer_qty: 1 }));
+
+          setItems([...mappedItm, ...mappedBuybacks, ...mappedExchanges, ...mappedGift, ...mappedPack]);
         }
       } finally {
         setIsLoading(false)
@@ -77,7 +112,13 @@ export default function NewTransferPage() {
   }, [appUser]);
 
   // Determine source warehouse dynamically based on item type
-  const sourceWarehouseId = items[0]?.warehouse_id || items[0]?.current_warehouse_id || items[0]?.origin_warehouse_id;
+  // Determine source warehouse dynamically based on item type, with URL ?from= fallback
+  const sourceWarehouseId =
+    items[0]?.warehouse_id ||
+    items[0]?.current_warehouse_id ||
+    items[0]?.origin_warehouse_id ||
+    fromParam ||
+    '';
   const sourceWarehouse = warehouses.find(w => w.id === sourceWarehouseId);
 
   const updateBulkQty = (id: string, qty: number) => {
@@ -93,7 +134,9 @@ export default function NewTransferPage() {
   }
 
   const handleDispatch = async () => {
+    
     if (!toWarehouseId) return toast.error("Please select a destination branch");
+    if (!sourceWarehouseId) return toast.error("Source branch is missing. Go back and select a branch.");
     
     // ✨ FIX: Pre-Flight Check to block double transfers for strictly tracked items
     const alreadyInTransit = items.some(itm => itm._type === 'inventory' && itm.status && itm.status.includes('transit'));
@@ -112,13 +155,15 @@ export default function NewTransferPage() {
       const innerQrHash = `INN-${crypto.randomUUID().slice(0,8).toUpperCase()}`
       
       // Separate Bulk items for JSON storage
-      const bulkItems = items.filter(i => i._type === 'gifting' || i._type === 'packaging').map(i => ({
-         id: i.id,
-         _type: i._type,
-         item_name: i.item_name,
-         quantity: i.transfer_qty
-      }));
-
+      const bulkItems = items
+  .filter(i => ['gifting', 'packaging', 'buyback', 'exchange'].includes(i._type))
+  .map(i => ({
+    id: i.id,
+    _type: i._type,
+    item_name: i.item_name || i.barcode || i.item_category,
+    quantity: i.transfer_qty ?? 1,
+    from_warehouse_id: i.warehouse_id || sourceWarehouseId,
+  }));
       // 1. Create the Main Transfer Record
       const transferPayload: any = {
         company_id: appUser?.company_id,
@@ -163,7 +208,9 @@ export default function NewTransferPage() {
             
       } else {
          // Normal Inventory Line Creation
+         // Normal Inventory Line Creation
          const invItems = items.filter(i => i._type === 'inventory');
+         
          if (invItems.length > 0) {
            const lines = invItems.map(itm => ({ transfer_id: transfer.id, item_id: itm.id }))
            
@@ -178,18 +225,26 @@ export default function NewTransferPage() {
 
          // ✨ NEW: Deduct Stock for Gifting and Packaging
          for (const bulk of bulkItems) {
+          if (bulk._type === 'gifting' || bulk._type === 'packaging') {
             const tableName = bulk._type === 'gifting' ? 'gifting_inventory' : 'packaging_inventory';
-            
-            // Read current count safely
             const { data: curr } = await supabase.from(tableName).select('stock_count').eq('id', bulk.id).single();
-            
+        
             if (curr && curr.stock_count >= bulk.quantity) {
-               const { error: updErr } = await supabase.from(tableName).update({ stock_count: curr.stock_count - bulk.quantity }).eq('id', bulk.id);
-               if (updErr) throw new Error(`Failed to deduct stock for ${bulk.item_name}`);
+              const { error: updErr } = await supabase
+                .from(tableName)
+                .update({ stock_count: curr.stock_count - bulk.quantity })
+                .eq('id', bulk.id);
+              if (updErr) throw new Error(`Failed to deduct stock for ${bulk.item_name}`);
             } else {
-               throw new Error(`Insufficient stock available for ${bulk.item_name} at time of dispatch.`);
+              throw new Error(`Insufficient stock available for ${bulk.item_name} at time of dispatch.`);
             }
-         }
+          } else if (bulk._type === 'buyback') {
+            await supabase
+              .from('buybacks')
+              .update({ status: 'in_transit_to_ho' })
+              .eq('id', bulk.id);
+          }
+        }
       }
 
       toast.success("Consignment Dispatched & Secured")
@@ -338,12 +393,14 @@ export default function NewTransferPage() {
                       const inTransit = itm._type === 'inventory' && itm.status && itm.status.includes('transit');
                       
                       return (
-                      <TableRow key={itm.id} className="border-b last:border-0 hover:bg-gray-50/50">
+                        <TableRow key={itm.id} className="border-b last:border-0 hover:bg-gray-50/50">
                         <TableCell className="px-6 py-3 font-mono text-xs font-bold text-gray-900 flex items-center gap-2">
                           {isBulk ? itm.item_name : (transferType === 'repair' ? itm.ticket_number : itm.barcode)}
                           
                           {itm._type === 'gifting' && <Badge variant="outline" className="ml-2 text-[9px] h-4 bg-rose-50 text-rose-600 border-rose-200 shadow-none"><Gift className="w-2.5 h-2.5 mr-1"/> GIFTING</Badge>}
                           {itm._type === 'packaging' && <Badge variant="outline" className="ml-2 text-[9px] h-4 bg-cyan-50 text-cyan-600 border-cyan-200 shadow-none"><Box className="w-2.5 h-2.5 mr-1"/> PACKAGING</Badge>}
+                          {itm._type === 'buyback' && <Badge variant="outline" className="ml-2 text-[9px] h-4 bg-amber-50 text-amber-700 border-amber-200 shadow-none">BUYBACK</Badge>}
+                          {itm._type === 'exchange' && <Badge variant="outline" className="ml-2 text-[9px] h-4 bg-purple-50 text-purple-700 border-purple-200 shadow-none">EXCHANGE</Badge>}
 
                           {/* Warning for standard inventory already in transit */}
                           {inTransit && (
