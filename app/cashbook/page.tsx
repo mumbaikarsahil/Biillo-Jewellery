@@ -322,6 +322,8 @@ export default function DailyCashbook() {
         const partyWithAdv =
           advAdjusted > 0 ? `${party} (adv: ${advAdjusted.toLocaleString("en-IN")})` : party;
 
+        let pushedCollectionRow = false;
+
         if (inv.split_payments && Object.keys(inv.split_payments).length > 0) {
           let advShown = false;
           Object.entries(inv.split_payments).forEach(([mode, amt]) => {
@@ -338,6 +340,7 @@ export default function DailyCashbook() {
                 clt: "SI",
               });
               advShown = true;
+              pushedCollectionRow = true;
               calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
             }
           });
@@ -361,27 +364,26 @@ export default function DailyCashbook() {
               tag: "SALE",
               clt: "SI",
             });
+            pushedCollectionRow = true;
             calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
-          } else if (
-            advAdjusted > 0 ||
-            Number(inv.kitty_payment || 0) > 0 ||
-            Number(inv.wallet_payment || 0) > 0
-          ) {
-            const zeroMode =
-              advAdjusted > 0 ? "ADV" : Number(inv.kitty_payment || 0) > 0 ? "HP" : "WALLET";
-            parsedTx.push({
-              bno: inv.invoice_number,
-              party: partyWithAdv,
-              partySub,
-              amount: 0,
-              payment: zeroMode,
-              tag: "SALE",
-              clt: "SI",
-            });
           }
         }
-      });
 
+        // Edge case: fully settled by advance (or kitty/wallet) with 0 fresh collection today
+        if (!pushedCollectionRow && (advAdjusted > 0 || Number(inv.kitty_payment || 0) > 0 || Number(inv.wallet_payment || 0) > 0)) {
+          const isAdv = advAdjusted > 0;
+          parsedTx.push({
+            bno: inv.invoice_number,
+            party: isAdv ? `${party} (full advance)` : party,
+            partySub,
+            amount: isAdv ? advAdjusted : 0,
+            payment: isAdv ? "ADV" : Number(inv.kitty_payment || 0) > 0 ? "HP" : "WALLET",
+            tag: "SALE",
+            clt: "SI",
+            isAdvanceOnly: isAdv,
+          });
+        }
+      });
       // Parse Custom Order Payments
       ordPayData?.forEach((p: any) => {
         const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
