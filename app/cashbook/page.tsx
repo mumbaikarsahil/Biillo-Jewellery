@@ -362,6 +362,22 @@ export default function DailyCashbook() {
               clt: "SI",
             });
             calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
+          } else if (
+            advAdjusted > 0 ||
+            Number(inv.kitty_payment || 0) > 0 ||
+            Number(inv.wallet_payment || 0) > 0
+          ) {
+            const zeroMode =
+              advAdjusted > 0 ? "ADV" : Number(inv.kitty_payment || 0) > 0 ? "HP" : "WALLET";
+            parsedTx.push({
+              bno: inv.invoice_number,
+              party: partyWithAdv,
+              partySub,
+              amount: 0,
+              payment: zeroMode,
+              tag: "SALE",
+              clt: "SI",
+            });
           }
         }
       });
