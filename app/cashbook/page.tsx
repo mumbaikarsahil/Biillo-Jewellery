@@ -70,8 +70,52 @@ const normalizeDenominations = (raw: any): Denominations => {
   return result;
 };
 
+const formatDateShort = (isoString: string) => {
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "2-digit",
+    }).format(new Date(isoString));
+  } catch {
+    return isoString;
+  }
+};
+
+const formatAdvanceDates = (history: any): string => {
+  let arr = history;
+  if (typeof arr === "string") {
+    try {
+      arr = JSON.parse(arr);
+    } catch {
+      return "";
+    }
+  }
+  if (!Array.isArray(arr) || arr.length === 0) return "";
+
+  const dates = arr
+    .map((entry: any) => entry?.date || entry?.payment_date || entry?.created_at || entry?.paid_at)
+    .filter(Boolean)
+    .map((d: string) => {
+      const parsed = new Date(d);
+      return Number.isNaN(parsed.getTime()) ? String(d) : formatDateShort(d);
+    });
+
+  return Array.from(new Set(dates)).join(", ");
+};
+
 const makeBlankRow = () => ({ particulars: "", amount: "" });
-const makeBlankTx = () => ({ bno: "", party: "", partySub: "", amount: "", payment: "", tag: "", clt: "" });
+const makeBlankTx = () => ({
+  bno: "",
+  party: "",
+  partySub: "",
+  amount: "",
+  payment: "",
+  tag: "",
+  clt: "",
+  collectedCash: 0,
+  isAdvanceOnly: false,
+});
 
 export default function DailyCashbook() {
   const { appUser } = useAuth();
@@ -127,13 +171,27 @@ export default function DailyCashbook() {
         return s === "CANCELLED" || s === "CANCELED" || s === "VOID" || s === "VOIDED";
       };
 
-      // 1. Fetch Auto-Transactions (Invoices)
-      const { data: invData } = await supabase
+      // 1. Fetch Auto-Transactions (Invoices) including advance_history & exchange_value
+      const { data: invData, error: invErr } = await supabase
         .from("invoices")
-        .select("invoice_number, final_total, advance_adjusted, kitty_payment, wallet_payment, payment_mode, split_payments, voucher_code, voucher_discount, status, customers(full_name)")
+        .select(
+          `
+          invoice_number, final_total, exchange_value, advance_adjusted, advance_history,
+          kitty_payment, wallet_payment, payment_mode, split_payments, voucher_code,
+          voucher_discount, status,
+          customers(full_name),
+          invoice_items(
+            inventory_items(barcode, sku_reference)
+          )
+          `
+        )
         .eq("warehouse_id", selectedLocation)
         .gte("created_at", startOfDay)
         .lte("created_at", endOfDay);
+
+      if (invErr) {
+        console.error("Invoices Fetch Error:", invErr.message, invErr.code);
+      }
 
       const activeInvoices = (invData || []).filter((i: any) => !isCancelledOrVoid(i.status));
 
@@ -308,82 +366,95 @@ export default function DailyCashbook() {
       };
 
       let parsedTx: any[] = [];
-      let calcSummary: Record<string, number> = { CASH: 0, CARD: 0, UPI: 0, ADV: 0, HP: 0 };
+      let calcSummary: Record<string, number> = { CASH: 0, CARD: 0, UPI: 0, ADV: 0, EXCH: 0, HP: 0 };
 
       // Parse Invoices
       activeInvoices.forEach((inv: any) => {
         const { party, partySub } = resolveParty(inv.voucher_code, inv.voucher_discount);
         const advAdjusted = Number(inv.advance_adjusted || 0);
+        const exchValue = Number(inv.exchange_value || 0);
+        const kittyPay = Number(inv.kitty_payment || 0);
+        const walletPay = Number(inv.wallet_payment || 0);
+        const finalTotal = Number(inv.final_total || 0);
+        const advDates = formatAdvanceDates(inv.advance_history);
 
         if (advAdjusted > 0) {
           calcSummary["ADV"] = (calcSummary["ADV"] || 0) + advAdjusted;
         }
+        if (exchValue > 0) {
+          calcSummary["EXCH"] = (calcSummary["EXCH"] || 0) + exchValue;
+        }
 
-        const partyWithAdv =
-          advAdjusted > 0 ? `${party} (adv: ${advAdjusted.toLocaleString("en-IN")})` : party;
-
-        let pushedCollectionRow = false;
+        const breakupParts: string[] = [];
+        let collectedToday = 0;
+        let collectedCash = 0;
 
         if (inv.split_payments && Object.keys(inv.split_payments).length > 0) {
-          let advShown = false;
           Object.entries(inv.split_payments).forEach(([mode, amt]) => {
             const numAmt = Number(amt);
             if (numAmt > 0 && ["cash", "card", "upi", "bank"].includes(mode.toLowerCase())) {
               const finalMode = normalizeMode(mode);
-              parsedTx.push({
-                bno: inv.invoice_number,
-                party: !advShown ? partyWithAdv : party,
-                partySub,
-                amount: numAmt,
-                payment: finalMode,
-                tag: "SALE",
-                clt: "SI",
-              });
-              advShown = true;
-              pushedCollectionRow = true;
+              breakupParts.push(`${finalMode} ${numAmt.toLocaleString("en-IN")}`);
+              collectedToday += numAmt;
+              if (finalMode === "CASH") collectedCash += numAmt;
               calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
             }
           });
         } else {
-          const netCollectedToday = Math.max(
-            0,
-            Number(inv.final_total) -
-              advAdjusted -
-              Number(inv.kitty_payment || 0) -
-              Number(inv.wallet_payment || 0)
-          );
-
+          const netCollectedToday = Math.max(0, finalTotal - advAdjusted - kittyPay - walletPay);
           if (netCollectedToday > 0) {
             const finalMode = normalizeMode(inv.payment_mode);
-            parsedTx.push({
-              bno: inv.invoice_number,
-              party: partyWithAdv,
-              partySub,
-              amount: netCollectedToday,
-              payment: finalMode,
-              tag: "SALE",
-              clt: "SI",
-            });
-            pushedCollectionRow = true;
+            breakupParts.push(`${finalMode} ${netCollectedToday.toLocaleString("en-IN")}`);
+            collectedToday = netCollectedToday;
+            if (finalMode === "CASH") collectedCash = netCollectedToday;
             calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
           }
         }
 
-        // Edge case: fully settled by advance (or kitty/wallet) with 0 fresh collection today
-        if (!pushedCollectionRow && (advAdjusted > 0 || Number(inv.kitty_payment || 0) > 0 || Number(inv.wallet_payment || 0) > 0)) {
-          const isAdv = advAdjusted > 0;
-          parsedTx.push({
-            bno: inv.invoice_number,
-            party: isAdv ? `${party} (full advance)` : party,
-            partySub,
-            amount: isAdv ? advAdjusted : 0,
-            payment: isAdv ? "ADV" : Number(inv.kitty_payment || 0) > 0 ? "HP" : "WALLET",
-            tag: "SALE",
-            clt: "SI",
-            isAdvanceOnly: isAdv,
-          });
+        if (exchValue > 0) {
+          breakupParts.push(`EXCH ${exchValue.toLocaleString("en-IN")}`);
         }
+        if (advAdjusted > 0) {
+          const dateSuffix = advDates ? ` (${advDates})` : "";
+          breakupParts.push(`ADV ${advAdjusted.toLocaleString("en-IN")}${dateSuffix}`);
+        }
+        if (kittyPay > 0) {
+          breakupParts.push(`HP ${kittyPay.toLocaleString("en-IN")}`);
+        }
+        if (walletPay > 0) {
+          breakupParts.push(`WALLET ${walletPay.toLocaleString("en-IN")}`);
+        }
+
+        const paymentLabel = breakupParts.length > 0 ? breakupParts.join(" + ") : "CASH 0";
+        const grossBillAmount = finalTotal + exchValue;
+
+        const rawItems = Array.isArray(inv.invoice_items) ? inv.invoice_items : [];
+        const tagNumbers = Array.from(
+          new Set(
+            rawItems
+              .map((item: any) => {
+                const invObj = Array.isArray(item.inventory_items)
+                  ? item.inventory_items[0]
+                  : item.inventory_items;
+                return invObj?.barcode || invObj?.sku_reference;
+              })
+              .filter(Boolean)
+          )
+        );
+        const actualTagString = tagNumbers.length > 0 ? tagNumbers.join(", ") : "SALE";
+        parsedTx.push({
+          bno: inv.invoice_number,
+          party,
+          partySub,
+          amount: grossBillAmount,
+          payment: paymentLabel,
+          collectedCash,
+          tag: actualTagString,
+          clt: "SI",
+          isAdvanceOnly: collectedToday === 0 && exchValue === 0 && advAdjusted > 0,
+        });
       });
+
       // Parse Custom Order Payments
       ordPayData?.forEach((p: any) => {
         const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
@@ -401,8 +472,10 @@ export default function DailyCashbook() {
           partySub,
           amount: numAmt,
           payment: finalMode,
+          collectedCash: finalMode === "CASH" ? numAmt : 0,
           tag: "ORD",
           clt: "ORD",
+          isAdvanceOnly: false,
         });
         calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
       });
@@ -419,8 +492,10 @@ export default function DailyCashbook() {
           partySub: "",
           amount: numAmt,
           payment: finalMode,
+          collectedCash: finalMode === "CASH" ? numAmt : 0,
           tag: "HP",
           clt: "KIT",
+          isAdvanceOnly: false,
         });
 
         calcSummary["HP"] = (calcSummary["HP"] || 0) + numAmt;
@@ -434,7 +509,6 @@ export default function DailyCashbook() {
         .eq("record_date", date)
         .maybeSingle();
 
-      // Apply saved party name overrides before padding and setting state
       if (cbData?.party_overrides && typeof cbData.party_overrides === "object") {
         const overrides = cbData.party_overrides as Record<string, string>;
         parsedTx = parsedTx.map((row, idx) => {
@@ -443,7 +517,6 @@ export default function DailyCashbook() {
         });
       }
 
-      // Pad with minimal empty rows
       const minRows = Math.max(3, parsedTx.length + 2);
       while (parsedTx.length < minRows) {
         parsedTx.push(makeBlankTx());
@@ -490,8 +563,11 @@ export default function DailyCashbook() {
   const addTransactionRow = () => setTransactions([...transactions, makeBlankTx()]);
 
   // --- Calculations ---
-  const autoCashTxs = transactions.filter((t) => t.payment === "CASH" && t.bno);
-  const totalAutoCash = autoCashTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  const autoCashTxs = transactions.filter((t) => t.tag === "SALE" && (t.collectedCash || 0) > 0);
+  const ordCashTxs = transactions.filter((t) => t.tag === "ORD" && t.payment === "CASH" && t.bno);
+  const totalAutoCash =
+    autoCashTxs.reduce((sum, tx) => sum + (Number(tx.collectedCash) || 0), 0) +
+    ordCashTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
 
   const numYesterdayCash = Number(yesterdayCash) || 0;
   const totalManualCash = cashInOut.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
@@ -507,7 +583,8 @@ export default function DailyCashbook() {
   const diff = totalDenominations - closingBalance;
 
   const totalSale = (summary["CASH"] || 0) + (summary["CARD"] || 0) + (summary["UPI"] || 0);
-  const overallFinalTotal = totalSale + (summary["ADV"] || 0) + (summary["HP"] || 0);
+  const overallFinalTotal =
+    totalSale + (summary["ADV"] || 0) + (summary["EXCH"] || 0) + (summary["HP"] || 0);
 
   const handleSave = async () => {
     if (!selectedLocation || !appUser?.company_id) {
@@ -517,7 +594,6 @@ export default function DailyCashbook() {
     try {
       const cleanDenoms = normalizeDenominations(denominations);
 
-      // Save edited party names keyed by bill + payment mode + row index
       const partyOverrides: Record<string, string> = {};
       transactions.forEach((row, idx) => {
         if (row.bno && row.party) {
@@ -655,14 +731,31 @@ export default function DailyCashbook() {
                 </div>
 
                 <div className="flex flex-1 flex-col">
-                  {/* Dynamic Auto Cash Transactions */}
+                  {/* Dynamic Auto Cash Transactions (Sales) */}
                   {autoCashTxs.map((tx, i) => (
-                    <div key={`auto-${i}`} className="flex border-b border-slate-300 bg-white min-h-[24px]">
+                    <div key={`auto-sale-${i}`} className="flex border-b border-slate-300 bg-white min-h-[24px]">
                       <div className="w-8 border-r border-slate-300 flex items-center justify-center text-blue-600 font-bold"></div>
                       <div className="flex-1 border-r border-slate-300">
                         <SheetInput
                           readOnly
-                          value={tx.bno ? (tx.tag === "HP" ? `Kitty No: ${tx.bno}` : `Ref No: ${tx.bno}`) : "Cash Receipt"}
+                          value={tx.bno ? `Ref No: ${tx.bno}` : "Cash Receipt"}
+                          className="text-blue-700 font-medium"
+                        />
+                      </div>
+                      <div className="w-24">
+                        <SheetInput readOnly type="number" align="right" value={tx.collectedCash} className="text-blue-700 font-medium" />
+                      </div>
+                    </div>
+                  ))}
+
+                  {/* Dynamic Auto Cash Transactions (Custom Orders) */}
+                  {ordCashTxs.map((tx, i) => (
+                    <div key={`auto-ord-${i}`} className="flex border-b border-slate-300 bg-white min-h-[24px]">
+                      <div className="w-8 border-r border-slate-300 flex items-center justify-center text-blue-600 font-bold"></div>
+                      <div className="flex-1 border-r border-slate-300">
+                        <SheetInput
+                          readOnly
+                          value={tx.bno ? `Ref No: ${tx.bno}` : "Order Cash"}
                           className="text-blue-700 font-medium"
                         />
                       </div>
@@ -801,13 +894,18 @@ export default function DailyCashbook() {
               <div className="w-24 p-1 text-center border-r border-black">B.NO</div>
               <div className="flex-[2] p-1 text-center border-r border-black">PARTY NAME</div>
               <div className="w-24 p-1 text-center border-r border-black">AMOUNT</div>
-              <div className="flex-[1.5] p-1 text-center border-r border-black">PAYMENT</div>
-              <div className="w-20 p-1 text-center border-r border-black">TAG NO</div>
+              <div className="flex-[2.2] min-w-[170px] p-1 text-center border-r border-black">PAYMENT</div>
+              <div className="w-28 p-1 text-center border-r border-black">TAG NO</div>
               <div className="w-16 p-1 text-center">CLT</div>
             </div>
 
             {transactions.map((row, i) => (
-              <div key={i} className="flex border-b border-slate-300 bg-[#fff2cc]/20 min-h-[24px]">
+              <div
+                key={i}
+                className={`flex border-b border-slate-300 min-h-[24px] ${
+                  row.isAdvanceOnly ? "bg-amber-50/70 italic" : "bg-[#fff2cc]/20"
+                }`}
+              >
                 <div className="w-24 border-r border-black pl-1">
                   <SheetInput readOnly value={row.bno} className="font-bold text-blue-900" />
                 </div>
@@ -824,16 +922,28 @@ export default function DailyCashbook() {
                   )}
                 </div>
                 <div className="w-24 border-r border-black pr-1">
-                  <SheetInput readOnly type="number" align="right" value={row.amount || ""} className="font-bold text-blue-900" />
+                  <SheetInput
+                    readOnly
+                    type="number"
+                    align="right"
+                    value={row.amount === 0 ? "0" : row.amount || ""}
+                    className={`font-bold ${row.isAdvanceOnly ? "text-amber-700" : "text-blue-900"}`}
+                  />
                 </div>
-                <div className="flex-[1.5] border-r border-black">
-                  <SheetInput readOnly align="center" value={row.payment} />
+                <div className="flex-[2.2] min-w-[170px] border-r border-black">
+                  <SheetInput
+                    readOnly
+                    align="center"
+                    value={row.payment}
+                    className={`text-[10px] ${row.isAdvanceOnly ? "font-bold text-amber-700" : ""}`}
+                  />
                 </div>
-                <div className="w-20 border-r border-black">
+                <div className="w-28 border-r border-black">
                   <SheetInput
                     align="center"
                     value={row.tag}
                     onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "tag", e.target.value)}
+                    className="text-[10px] font-mono"
                   />
                 </div>
                 <div className="w-16">
@@ -855,8 +965,8 @@ export default function DailyCashbook() {
               <div className="w-24 p-1 text-right border-r border-black bg-[#ffff00] font-mono">
                 {totalTransactions.toLocaleString()}
               </div>
-              <div className="flex-[1.5] border-r border-black bg-[#fff2cc]"></div>
-              <div className="w-20 border-r border-black bg-[#fff2cc]"></div>
+              <div className="flex-[2.2] min-w-[170px] border-r border-black bg-[#fff2cc]"></div>
+              <div className="w-28 border-r border-black bg-[#fff2cc]"></div>
               <div className="w-16 bg-[#fff2cc]"></div>
             </div>
           </div>
@@ -882,7 +992,7 @@ export default function DailyCashbook() {
                   </div>
                 </div>
 
-                {["ADV", "HP"].map((type) => (
+                {["ADV", "EXCH", "HP"].map((type) => (
                   <div key={type} className="flex border-b border-black min-h-[24px]">
                     <div className="flex-1 p-1 border-r border-black font-medium text-center">{type}</div>
                     <div className="w-24 p-1 text-right font-mono bg-white flex items-center justify-end pr-1">
