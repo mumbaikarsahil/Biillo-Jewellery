@@ -1,8 +1,18 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { format } from "date-fns";
-import { Save, RefreshCw, Store, Loader2, Plus } from "lucide-react";
+import {
+  Save,
+  RefreshCw,
+  Store,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Printer,
+  Download,
+  Trash2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
@@ -18,6 +28,7 @@ interface SheetInputProps {
   align?: "left" | "center" | "right";
   readOnly?: boolean;
   placeholder?: string;
+  title?: string;
 }
 
 const SheetInput = ({
@@ -28,6 +39,7 @@ const SheetInput = ({
   align = "left",
   readOnly = false,
   placeholder = "",
+  title = "",
 }: SheetInputProps) => (
   <input
     type={type}
@@ -35,6 +47,7 @@ const SheetInput = ({
     onChange={onChange}
     readOnly={readOnly}
     placeholder={placeholder}
+    title={title}
     className={`w-full h-full min-h-[24px] px-1 border-none bg-transparent focus:ring-1 focus:ring-blue-500 focus:outline-none outline-none ${
       align === "right" ? "text-right" : align === "center" ? "text-center" : "text-left"
     } ${readOnly ? "text-slate-700" : ""} ${className}`}
@@ -104,8 +117,53 @@ const formatAdvanceDates = (history: any): string => {
   return Array.from(new Set(dates)).join(", ");
 };
 
-const makeBlankRow = () => ({ particulars: "", amount: "" });
-const makeBlankTx = () => ({
+const getSaleCashAmount = (tx: any): number => {
+  if (Number(tx.collectedCash) > 0) return Number(tx.collectedCash);
+  const match = String(tx.payment || "").match(/\bCASH\s+([\d,]+(?:\.\d+)?)/i);
+  return match ? Number(match[1].replace(/,/g, "")) : 0;
+};
+
+type CashFlowRow = {
+  id: string;
+  particulars: string;
+  amount: string;
+  sign: 1 | -1;
+  isAuto?: boolean;
+};
+
+type TxRow = {
+  key: string;
+  bno: string;
+  party: string;
+  partySub: string;
+  amount: string;
+  payment: string;
+  tag: string;
+  clt: string;
+  collectedCash: number;
+  isAdvanceOnly: boolean;
+  isManualRow?: boolean;
+  edited?: boolean;
+  original?: {
+    bno: string;
+    party: string;
+    amount: string;
+    payment: string;
+    tag: string;
+    clt: string;
+  };
+};
+
+const makeBlankExpense = () => ({ particulars: "", amount: "" });
+const makeBlankCashFlow = (sign: 1 | -1 = 1): CashFlowRow => ({
+  id: `cf-${crypto.randomUUID().slice(0, 8)}`,
+  particulars: "",
+  amount: "",
+  sign,
+  isAuto: false,
+});
+const makeBlankTx = (): TxRow => ({
+  key: `manual-${crypto.randomUUID().slice(0, 8)}`,
   bno: "",
   party: "",
   partySub: "",
@@ -115,7 +173,12 @@ const makeBlankTx = () => ({
   clt: "",
   collectedCash: 0,
   isAdvanceOnly: false,
+  isManualRow: true,
+  edited: false,
 });
+
+const SUMMARY_KEYS = ["GPAY", "CASH", "CARD", "ADV", "HP", "GOLD", "OLD_PRD"] as const;
+type SummaryKey = (typeof SUMMARY_KEYS)[number];
 
 export default function DailyCashbook() {
   const { appUser } = useAuth();
@@ -126,15 +189,25 @@ export default function DailyCashbook() {
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Manual States
+  // Manual & Ledger States
   const [yesterdayCash, setYesterdayCash] = useState<string>("");
-  const [cashInOut, setCashInOut] = useState([makeBlankRow(), makeBlankRow()]);
-  const [expenses, setExpenses] = useState([makeBlankRow(), makeBlankRow()]);
+  const [cashFlows, setCashFlows] = useState<CashFlowRow[]>([makeBlankCashFlow(-1), makeBlankCashFlow(-1)]);
+  const [expenses, setExpenses] = useState([makeBlankExpense(), makeBlankExpense(), makeBlankExpense()]);
   const [denominations, setDenominations] = useState<Denominations>({ ...EMPTY_DENOMINATIONS });
 
-  // Auto-Fetched States
-  const [transactions, setTransactions] = useState<any[]>([]);
-  const [summary, setSummary] = useState<Record<string, number>>({});
+  // Transactions & Summary
+  const [transactions, setTransactions] = useState<TxRow[]>([]);
+  const [summary, setSummary] = useState<Record<SummaryKey, number>>({
+    GPAY: 0,
+    CASH: 0,
+    CARD: 0,
+    ADV: 0,
+    HP: 0,
+    GOLD: 0,
+    OLD_PRD: 0,
+  });
+  const [summaryOverrides, setSummaryOverrides] = useState<Partial<Record<SummaryKey, string>>>({});
+  const [useManualSummary, setUseManualSummary] = useState(false);
 
   const isManagerOrOwner = appUser?.role === "owner" || appUser?.role === "manager";
 
@@ -171,7 +244,7 @@ export default function DailyCashbook() {
         return s === "CANCELLED" || s === "CANCELED" || s === "VOID" || s === "VOIDED";
       };
 
-      // 1. Fetch Auto-Transactions (Invoices) including advance_history & exchange_value
+      // 1. Fetch Invoices
       const { data: invData, error: invErr } = await supabase
         .from("invoices")
         .select(
@@ -196,16 +269,12 @@ export default function DailyCashbook() {
       const activeInvoices = (invData || []).filter((i: any) => !isCancelledOrVoid(i.status));
 
       // 2A. Fetch Custom Order Payments collected TODAY
-      const { data: rawOrdPayments, error: ordErr } = await supabase
+      const { data: rawOrdPayments } = await supabase
         .from("custom_order_payments")
         .select("*")
         .gte("payment_date", startOfDay)
         .lte("payment_date", endOfDay)
         .gt("amount", 0);
-
-      if (ordErr) {
-        console.error("Order Payments Fetch Error:", ordErr.message, ordErr.code, ordErr.details);
-      }
 
       let ordPayData: any[] = [];
       const paidOrderIdsToday = new Set<string>();
@@ -216,15 +285,11 @@ export default function DailyCashbook() {
         );
 
         if (orderIds.length > 0) {
-          const { data: matchedOrders, error: matchErr } = await supabase
+          const { data: matchedOrders } = await supabase
             .from("custom_orders")
             .select("id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount, advance_paid")
             .in("id", orderIds)
             .eq("origin_warehouse_id", selectedLocation);
-
-          if (matchErr) {
-            console.error("Matched Custom Orders Error:", matchErr.message, matchErr.code);
-          }
 
           const orderMap = Object.fromEntries(
             (matchedOrders || [])
@@ -242,18 +307,14 @@ export default function DailyCashbook() {
         }
       }
 
-      // 2B. Fallback: Custom Orders created TODAY with advance_paid > 0
-      const { data: directOrdersToday, error: directOrdErr } = await supabase
+      // 2B. Fallback: Custom Orders created TODAY
+      const { data: directOrdersToday } = await supabase
         .from("custom_orders")
         .select("id, order_number, origin_warehouse_id, status, voucher_code, voucher_amount, advance_paid")
         .eq("origin_warehouse_id", selectedLocation)
         .gte("created_at", startOfDay)
         .lte("created_at", endOfDay)
         .gt("advance_paid", 0);
-
-      if (directOrdErr) {
-        console.error("Direct Custom Orders Error:", directOrdErr.message, directOrdErr.code);
-      }
 
       (directOrdersToday || [])
         .filter((o: any) => !isCancelledOrVoid(o.status) && !paidOrderIdsToday.has(o.id))
@@ -266,8 +327,8 @@ export default function DailyCashbook() {
           });
         });
 
-      // 3. Fetch Harvesting Plan (HP) / Kitty Installments
-      const { data: kittyData, error: kittyErr } = await supabase
+      // 3. Fetch Kitty Installments (HP)
+      const { data: kittyData } = await supabase
         .from("kitty_installments")
         .select(`
           amount_paid,
@@ -281,9 +342,7 @@ export default function DailyCashbook() {
         .gte("payment_date", startOfDay)
         .lte("payment_date", endOfDay);
 
-      if (kittyErr) console.error("Kitty Fetch Error:", kittyErr.message, kittyErr.code);
-
-      // 4. Resolve Voucher -> Distributor Name & Sales Executive Name
+      // 4. Resolve Vouchers
       const voucherCodes = Array.from(
         new Set(
           [
@@ -347,9 +406,7 @@ export default function DailyCashbook() {
       const resolveParty = (voucherCode?: string | null, voucherDiscount?: number | null) => {
         const cleanCode = voucherCode?.trim().toUpperCase();
         const isVoucherCustomer = Boolean(cleanCode) || Number(voucherDiscount || 0) > 0;
-        if (!isVoucherCustomer) {
-          return { party: "Walking Customer", partySub: "" };
-        }
+        if (!isVoucherCustomer) return { party: "Walking Customer", partySub: "" };
         const match = cleanCode ? voucherLookup[cleanCode] : null;
         return {
           party: match?.distributorName || "Voucher Customer",
@@ -357,19 +414,26 @@ export default function DailyCashbook() {
         };
       };
 
-      const normalizeMode = (raw?: string | null) => {
+      const normalizeMode = (raw?: string | null): "CASH" | "CARD" | "GPAY" => {
         const upper = (raw || "CASH").toUpperCase();
-        if (upper === "GPAY" || upper.includes("UPI")) return "UPI";
         if (upper.includes("CARD")) return "CARD";
-        if (upper.includes("BANK")) return "BANK";
+        if (upper === "GPAY" || upper.includes("UPI") || upper.includes("BANK")) return "GPAY";
         return "CASH";
       };
 
-      let parsedTx: any[] = [];
-      let calcSummary: Record<string, number> = { CASH: 0, CARD: 0, UPI: 0, ADV: 0, EXCH: 0, HP: 0 };
+      let parsedTx: TxRow[] = [];
+      const calcSummary: Record<SummaryKey, number> = {
+        GPAY: 0,
+        CASH: 0,
+        CARD: 0,
+        ADV: 0,
+        HP: 0,
+        GOLD: 0,
+        OLD_PRD: 0,
+      };
 
       // Parse Invoices
-      activeInvoices.forEach((inv: any) => {
+      activeInvoices.forEach((inv: any, idx: number) => {
         const { party, partySub } = resolveParty(inv.voucher_code, inv.voucher_discount);
         const advAdjusted = Number(inv.advance_adjusted || 0);
         const exchValue = Number(inv.exchange_value || 0);
@@ -378,12 +442,8 @@ export default function DailyCashbook() {
         const finalTotal = Number(inv.final_total || 0);
         const advDates = formatAdvanceDates(inv.advance_history);
 
-        if (advAdjusted > 0) {
-          calcSummary["ADV"] = (calcSummary["ADV"] || 0) + advAdjusted;
-        }
-        if (exchValue > 0) {
-          calcSummary["EXCH"] = (calcSummary["EXCH"] || 0) + exchValue;
-        }
+        if (advAdjusted > 0) calcSummary.ADV += advAdjusted;
+        if (exchValue > 0) calcSummary.GOLD += exchValue;
 
         const breakupParts: string[] = [];
         let collectedToday = 0;
@@ -392,12 +452,12 @@ export default function DailyCashbook() {
         if (inv.split_payments && Object.keys(inv.split_payments).length > 0) {
           Object.entries(inv.split_payments).forEach(([mode, amt]) => {
             const numAmt = Number(amt);
-            if (numAmt > 0 && ["cash", "card", "upi", "bank"].includes(mode.toLowerCase())) {
+            if (numAmt > 0 && ["cash", "card", "upi", "gpay", "bank"].includes(mode.toLowerCase())) {
               const finalMode = normalizeMode(mode);
               breakupParts.push(`${finalMode} ${numAmt.toLocaleString("en-IN")}`);
               collectedToday += numAmt;
               if (finalMode === "CASH") collectedCash += numAmt;
-              calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
+              calcSummary[finalMode] += numAmt;
             }
           });
         } else {
@@ -407,101 +467,106 @@ export default function DailyCashbook() {
             breakupParts.push(`${finalMode} ${netCollectedToday.toLocaleString("en-IN")}`);
             collectedToday = netCollectedToday;
             if (finalMode === "CASH") collectedCash = netCollectedToday;
-            calcSummary[finalMode] = (calcSummary[finalMode] || 0) + netCollectedToday;
+            calcSummary[finalMode] += netCollectedToday;
           }
         }
 
-        if (exchValue > 0) {
-          breakupParts.push(`EXCH ${exchValue.toLocaleString("en-IN")}`);
-        }
+        if (exchValue > 0) breakupParts.push(`EXCH ${exchValue.toLocaleString("en-IN")}`);
         if (advAdjusted > 0) {
-          const dateSuffix = advDates ? ` (${advDates})` : "";
-          breakupParts.push(`ADV ${advAdjusted.toLocaleString("en-IN")}${dateSuffix}`);
+          breakupParts.push(`ADV ${advAdjusted.toLocaleString("en-IN")}${advDates ? ` (${advDates})` : ""}`);
         }
-        if (kittyPay > 0) {
-          breakupParts.push(`HP ${kittyPay.toLocaleString("en-IN")}`);
-        }
-        if (walletPay > 0) {
-          breakupParts.push(`WALLET ${walletPay.toLocaleString("en-IN")}`);
-        }
-
-        const paymentLabel = breakupParts.length > 0 ? breakupParts.join(" + ") : "CASH 0";
-        const grossBillAmount = finalTotal + exchValue;
+        if (kittyPay > 0) breakupParts.push(`HP ${kittyPay.toLocaleString("en-IN")}`);
+        if (walletPay > 0) breakupParts.push(`WALLET ${walletPay.toLocaleString("en-IN")}`);
 
         const rawItems = Array.isArray(inv.invoice_items) ? inv.invoice_items : [];
         const tagNumbers = Array.from(
           new Set(
             rawItems
               .map((item: any) => {
-                const invObj = Array.isArray(item.inventory_items)
-                  ? item.inventory_items[0]
-                  : item.inventory_items;
+                const invObj = Array.isArray(item.inventory_items) ? item.inventory_items[0] : item.inventory_items;
                 return invObj?.barcode || invObj?.sku_reference;
               })
               .filter(Boolean)
           )
         );
-        const actualTagString = tagNumbers.length > 0 ? tagNumbers.join(", ") : "SALE";
-        parsedTx.push({
+
+        const grossBillAmount = finalTotal + exchValue;
+        const orig = {
           bno: inv.invoice_number,
           party,
-          partySub,
-          amount: grossBillAmount,
-          payment: paymentLabel,
-          collectedCash,
-          tag: actualTagString,
+          amount: String(grossBillAmount),
+          payment: breakupParts.length > 0 ? breakupParts.join(" + ") : "CASH 0",
+          tag: tagNumbers.length > 0 ? tagNumbers.join(", ") : "SI",
           clt: "SI",
+        };
+
+        parsedTx.push({
+          key: `inv-${inv.invoice_number}-${idx}`,
+          ...orig,
+          partySub,
+          collectedCash,
           isAdvanceOnly: collectedToday === 0 && exchValue === 0 && advAdjusted > 0,
+          original: orig,
         });
       });
 
-      // Parse Custom Order Payments
-      ordPayData?.forEach((p: any) => {
+      // Parse Custom Orders
+      ordPayData?.forEach((p: any, idx: number) => {
         const ord = Array.isArray(p.custom_orders) ? p.custom_orders[0] : p.custom_orders;
         if (!ord) return;
-
         const numAmt = Number(p.amount) || 0;
         if (numAmt <= 0) return;
 
         const { party, partySub } = resolveParty(ord.voucher_code, ord.voucher_amount);
         const finalMode = normalizeMode(p.payment_mode);
+        calcSummary[finalMode] += numAmt;
 
-        parsedTx.push({
+        const orig = {
           bno: ord.order_number,
           party,
-          partySub,
-          amount: numAmt,
+          amount: String(numAmt),
           payment: finalMode,
-          collectedCash: finalMode === "CASH" ? numAmt : 0,
-          tag: "ORD",
+          tag: "ORDER",
           clt: "ORD",
-          isAdvanceOnly: false,
-        });
-        calcSummary[finalMode] = (calcSummary[finalMode] || 0) + numAmt;
-      });
-
-      // Parse Kitty Installments (HP)
-      kittyData?.forEach((kit: any) => {
-        const numAmt = Number(kit.amount_paid);
-        const partyName = (kit.kitty_plans?.customers as any)?.full_name || "Walking Customer";
-        const finalMode = normalizeMode(kit.payment_mode);
+        };
 
         parsedTx.push({
-          bno: "KITTY",
-          party: partyName,
-          partySub: "",
-          amount: numAmt,
-          payment: finalMode,
+          key: `ord-${ord.order_number}-${idx}`,
+          ...orig,
+          partySub,
           collectedCash: finalMode === "CASH" ? numAmt : 0,
-          tag: "HP",
-          clt: "KIT",
           isAdvanceOnly: false,
+          original: orig,
         });
-
-        calcSummary["HP"] = (calcSummary["HP"] || 0) + numAmt;
       });
 
-      // 5. Fetch Manual Cashbook Entries & Saved Party Overrides
+      // Parse Kitty (HP)
+      kittyData?.forEach((kit: any, idx: number) => {
+        const numAmt = Number(kit.amount_paid) || 0;
+        const partyName = (kit.kitty_plans?.customers as any)?.full_name || "Walking Customer";
+        const finalMode = normalizeMode(kit.payment_mode);
+        calcSummary.HP += numAmt;
+
+        const orig = {
+          bno: "KITTY",
+          party: partyName,
+          amount: String(numAmt),
+          payment: finalMode,
+          tag: "HP",
+          clt: "KIT",
+        };
+
+        parsedTx.push({
+          key: `kit-${idx}`,
+          ...orig,
+          partySub: "",
+          collectedCash: finalMode === "CASH" ? numAmt : 0,
+          isAdvanceOnly: false,
+          original: orig,
+        });
+      });
+
+      // 5. Fetch Saved Cashbook
       const { data: cbData } = await supabase
         .from("daily_cashbooks")
         .select("*")
@@ -509,31 +574,80 @@ export default function DailyCashbook() {
         .eq("record_date", date)
         .maybeSingle();
 
-      if (cbData?.party_overrides && typeof cbData.party_overrides === "object") {
-        const overrides = cbData.party_overrides as Record<string, string>;
-        parsedTx = parsedTx.map((row, idx) => {
-          const key = row.bno ? `${row.bno}__${row.payment}__${idx}` : "";
-          return key && overrides[key] !== undefined ? { ...row, party: overrides[key] } : row;
-        });
-      }
+      // Apply saved overrides (supports both legacy party_overrides and full tx_edits)
+      const txEdits: Record<string, Partial<TxRow>> =
+        cbData?.tx_edits && typeof cbData.tx_edits === "object" ? cbData.tx_edits : {};
+      const partyOverrides: Record<string, string> =
+        cbData?.party_overrides && typeof cbData.party_overrides === "object" ? cbData.party_overrides : {};
 
-      const minRows = Math.max(3, parsedTx.length + 2);
-      while (parsedTx.length < minRows) {
-        parsedTx.push(makeBlankTx());
-      }
+      parsedTx = parsedTx.map((row, idx) => {
+        const legacyKey = row.bno ? `${row.bno}__${row.payment}__${idx}` : "";
+        const edit = txEdits[row.key] || txEdits[row.bno];
+        if (edit) {
+          return {
+            ...row,
+            bno: edit.bno ?? row.bno,
+            party: edit.party ?? row.party,
+            amount: edit.amount ?? row.amount,
+            payment: edit.payment ?? row.payment,
+            tag: edit.tag ?? row.tag,
+            clt: edit.clt ?? row.clt,
+            edited: true,
+          };
+        }
+        if (legacyKey && partyOverrides[legacyKey] !== undefined) {
+          return { ...row, party: partyOverrides[legacyKey], edited: true };
+        }
+        return row;
+      });
 
-      setTransactions(parsedTx);
+      // Append any saved manual ledger rows
+      const savedManualRows: TxRow[] = Array.isArray(cbData?.manual_transactions)
+        ? cbData.manual_transactions.map((r: any, i: number) => ({
+            key: r.key || `saved-manual-${i}`,
+            bno: r.bno || "",
+            party: r.party || "",
+            partySub: "",
+            amount: String(r.amount ?? ""),
+            payment: r.payment || "",
+            tag: r.tag || "",
+            clt: r.clt || "",
+            collectedCash: 0,
+            isAdvanceOnly: false,
+            isManualRow: true,
+          }))
+        : [];
+
+      const combinedTx = [...parsedTx, ...savedManualRows];
+      while (combinedTx.length < 5) combinedTx.push(makeBlankTx());
+
+      setTransactions(combinedTx);
       setSummary(calcSummary);
 
       if (cbData) {
         setYesterdayCash(cbData.yesterday_cash?.toString() || "");
-        setCashInOut([...(cbData.cash_in_out || []), makeBlankRow(), makeBlankRow()]);
-        setExpenses([...(cbData.expenses || []), makeBlankRow(), makeBlankRow()]);
+        const savedFlows: CashFlowRow[] = Array.isArray(cbData.cash_in_out)
+          ? cbData.cash_in_out.map((r: any, i: number) => ({
+              id: r.id || `cf-${i}`,
+              particulars: r.particulars || "",
+              amount: String(r.amount ?? ""),
+              sign: r.sign === -1 ? -1 : 1,
+              isAuto: false,
+            }))
+          : [];
+        setCashFlows([...savedFlows, makeBlankCashFlow(-1), makeBlankCashFlow(-1)]);
+        setExpenses([...(cbData.expenses || []), makeBlankExpense(), makeBlankExpense()]);
         setDenominations(normalizeDenominations(cbData.denominations));
+        if (cbData.summary_overrides && typeof cbData.summary_overrides === "object") {
+          setSummaryOverrides(cbData.summary_overrides);
+          setUseManualSummary(Boolean(cbData.use_manual_summary));
+        }
       } else {
-        setCashInOut([makeBlankRow(), makeBlankRow()]);
-        setExpenses([makeBlankRow(), makeBlankRow()]);
+        setCashFlows([makeBlankCashFlow(-1), makeBlankCashFlow(-1)]);
+        setExpenses([makeBlankExpense(), makeBlankExpense()]);
         setDenominations({ ...EMPTY_DENOMINATIONS });
+        setSummaryOverrides({});
+        setUseManualSummary(false);
 
         const prevDate = new Date(date);
         prevDate.setDate(prevDate.getDate() - 1);
@@ -544,47 +658,82 @@ export default function DailyCashbook() {
           .eq("record_date", format(prevDate, "yyyy-MM-dd"))
           .maybeSingle();
 
-        if (prevCb && prevCb.closing_balance != null) {
-          setYesterdayCash(prevCb.closing_balance.toString());
-        } else {
-          setYesterdayCash("");
-        }
+        setYesterdayCash(prevCb?.closing_balance != null ? prevCb.closing_balance.toString() : "");
       }
-    } catch (error) {
+    } catch {
       toast.error("Failed to load cashbook data.");
     } finally {
       setIsLoading(false);
     }
   };
 
-  // --- Dynamic Row Addition Handlers ---
-  const addCashInOutRow = () => setCashInOut([...cashInOut, makeBlankRow()]);
-  const addExpenseRow = () => setExpenses([...expenses, makeBlankRow()]);
-  const addTransactionRow = () => setTransactions([...transactions, makeBlankTx()]);
+  // --- Auto Cash Receipts (matching Excel Cash In / Out) ---
+  const autoCashRows = useMemo(() => {
+    return transactions
+      .filter((t) => t.bno && !t.isManualRow)
+      .map((t) => {
+        const cashAmt = t.clt === "ORD" ? (t.payment === "CASH" ? Number(t.amount) || 0 : 0) : getSaleCashAmount(t);
+        return { key: t.key, bno: t.bno, clt: t.clt, cashAmt };
+      })
+      .filter((r) => r.cashAmt > 0);
+  }, [transactions]);
 
-  // --- Calculations ---
-  const autoCashTxs = transactions.filter((t) => t.tag === "SALE" && (t.collectedCash || 0) > 0);
-  const ordCashTxs = transactions.filter((t) => t.tag === "ORD" && t.payment === "CASH" && t.bno);
-  const totalAutoCash =
-    autoCashTxs.reduce((sum, tx) => sum + (Number(tx.collectedCash) || 0), 0) +
-    ordCashTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  const totalAutoCash = autoCashRows.reduce((sum, r) => sum + r.cashAmt, 0);
+  const numOpeningCash = Number(yesterdayCash) || 0;
 
-  const numYesterdayCash = Number(yesterdayCash) || 0;
-  const totalManualCash = cashInOut.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
-  const totalExpense = expenses.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
+  const manualCashFlowNet = cashFlows.reduce(
+    (sum, r) => sum + (Number(r.amount) || 0) * (r.sign || 1),
+    0
+  );
+  const totalCashIn = numOpeningCash + totalAutoCash + manualCashFlowNet;
+  const totalExpense = expenses.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+  const expectedDrawerCash = totalCashIn - totalExpense;
+
   const totalDenominations = Object.entries(denominations).reduce(
     (sum, [note, pieces]) => sum + Number(note) * (Number(pieces) || 0),
     0
   );
-  const totalTransactions = transactions.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
+  const diff = totalDenominations - expectedDrawerCash;
 
-  const totalCashInSum = totalAutoCash + totalManualCash;
-  const closingBalance = numYesterdayCash + totalCashInSum - totalExpense;
-  const diff = totalDenominations - closingBalance;
+  const totalTransactions = transactions.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
 
-  const totalSale = (summary["CASH"] || 0) + (summary["CARD"] || 0) + (summary["UPI"] || 0);
+  const effectiveSummary: Record<SummaryKey, number> = useMemo(() => {
+    if (!useManualSummary) return summary;
+    const out = { ...summary };
+    SUMMARY_KEYS.forEach((k) => {
+      if (summaryOverrides[k] !== undefined && summaryOverrides[k] !== "") {
+        out[k] = Number(summaryOverrides[k]) || 0;
+      }
+    });
+    return out;
+  }, [summary, summaryOverrides, useManualSummary]);
+
+  const totalTender = effectiveSummary.GPAY + effectiveSummary.CASH + effectiveSummary.CARD;
   const overallFinalTotal =
-    totalSale + (summary["ADV"] || 0) + (summary["EXCH"] || 0) + (summary["HP"] || 0);
+    totalTender + effectiveSummary.ADV + effectiveSummary.HP + effectiveSummary.GOLD + effectiveSummary.OLD_PRD;
+
+  // --- Row Mutators ---
+  const updateTxField = (index: number, field: keyof TxRow, value: string) => {
+    setTransactions((prev) => {
+      const next = [...prev];
+      next[index] = { ...next[index], [field]: value, edited: true };
+      return next;
+    });
+  };
+
+  const resetTxRow = (index: number) => {
+    setTransactions((prev) => {
+      const next = [...prev];
+      const row = next[index];
+      if (!row?.original) return prev;
+      next[index] = { ...row, ...row.original, edited: false };
+      return next;
+    });
+  };
+
+  const deleteManualTxRow = (index: number) => {
+    setTransactions((prev) => prev.filter((_, i) => i !== index));
+  };
 
   const handleSave = async () => {
     if (!selectedLocation || !appUser?.company_id) {
@@ -592,25 +741,53 @@ export default function DailyCashbook() {
     }
     setIsSaving(true);
     try {
-      const cleanDenoms = normalizeDenominations(denominations);
-
+      const txEdits: Record<string, any> = {};
+      const manualTransactions: any[] = [];
       const partyOverrides: Record<string, string> = {};
+
       transactions.forEach((row, idx) => {
-        if (row.bno && row.party) {
-          partyOverrides[`${row.bno}__${row.payment}__${idx}`] = row.party;
+        if (!row.bno && !row.party && !row.amount) return;
+        if (row.isManualRow) {
+          manualTransactions.push({
+            key: row.key,
+            bno: row.bno,
+            party: row.party,
+            amount: row.amount,
+            payment: row.payment,
+            tag: row.tag,
+            clt: row.clt,
+          });
+        } else if (row.edited) {
+          txEdits[row.key] = {
+            bno: row.bno,
+            party: row.party,
+            amount: row.amount,
+            payment: row.payment,
+            tag: row.tag,
+            clt: row.clt,
+          };
+          if (row.bno && row.party) {
+            partyOverrides[`${row.bno}__${row.payment}__${idx}`] = row.party;
+          }
         }
       });
 
-      const payload = {
+      const payload: any = {
         company_id: appUser.company_id,
         warehouse_id: selectedLocation,
         record_date: date,
-        yesterday_cash: numYesterdayCash,
-        closing_balance: closingBalance,
-        cash_in_out: cashInOut.filter((r) => r.particulars || r.amount),
+        yesterday_cash: numOpeningCash,
+        closing_balance: expectedDrawerCash,
+        cash_in_out: cashFlows
+          .filter((r) => r.particulars || r.amount)
+          .map((r) => ({ id: r.id, particulars: r.particulars, amount: r.amount, sign: r.sign })),
         expenses: expenses.filter((r) => r.particulars || r.amount),
-        denominations: cleanDenoms,
+        denominations: normalizeDenominations(denominations),
         party_overrides: partyOverrides,
+        tx_edits: txEdits,
+        manual_transactions: manualTransactions,
+        summary_overrides: summaryOverrides,
+        use_manual_summary: useManualSummary,
         created_by: appUser.id || appUser.user_id,
         updated_at: new Date().toISOString(),
       };
@@ -625,28 +802,71 @@ export default function DailyCashbook() {
       if (!savedRow) throw new Error("Save was blocked (check daily_cashbooks RLS policy).");
 
       setDenominations(normalizeDenominations(savedRow.denominations));
-      toast.success("Cashbook saved successfully.");
+      toast.success("Cashbook saved with all edits.");
     } catch (error: any) {
-      console.error("Cashbook Save Error:", error);
       toast.error(`Save failed: ${error.message}`);
     } finally {
       setIsSaving(false);
     }
   };
 
-  const handleUpdateArray = (setter: any, array: any[], index: number, field: string, value: string) => {
-    const newArray = [...array];
-    newArray[index] = { ...newArray[index], [field]: value };
-    setter(newArray);
+  const exportCsv = () => {
+    const lines = [
+      ["B.NO", "PARTY NAME", "AMOUNT", "PAYMENT", "TAG NO", "CLT"].join(","),
+      ...transactions
+        .filter((t) => t.bno || t.party || t.amount)
+        .map((t) =>
+          [t.bno, t.party, t.amount, t.payment, t.tag, t.clt]
+            .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
+            .join(",")
+        ),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `cashbook-${date}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
+
   return (
-    <div className="p-4 md:p-6 max-w-[1200px] mx-auto font-sans min-h-screen">
+    <div className="p-4 md:p-6 max-w-[1280px] mx-auto font-sans min-h-screen print:p-0 print:max-w-none print:min-h-0">
+      <style jsx global>{`
+        @media print {
+          @page {
+            size: A4 landscape;
+            margin: 6mm;
+          }
+          html,
+          body {
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+            background: #ffffff !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+          header,
+          nav,
+          aside,
+          footer,
+          [data-bottom-nav],
+          .fixed.bottom-0,
+          .fixed.top-0 {
+            display: none !important;
+          }
+          input::placeholder {
+            color: transparent !important;
+          }
+        }
+      `}</style>
+
       {/* Header Controls */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap justify-between items-center gap-3 mb-5 print:hidden">
+        <div className="flex flex-wrap items-center gap-2.5">
           <Select value={selectedLocation} onValueChange={setSelectedLocation} disabled={!isManagerOrOwner}>
-            <SelectTrigger className="h-9 w-[220px] bg-white font-semibold">
+            <SelectTrigger className="h-9 w-[210px] bg-white font-semibold">
               <Store className="w-4 h-4 mr-2 text-slate-500" />
               <SelectValue placeholder="Select Branch" />
             </SelectTrigger>
@@ -662,56 +882,74 @@ export default function DailyCashbook() {
             type="date"
             value={date}
             onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDate(e.target.value)}
-            className="h-9 w-[160px] font-semibold bg-white"
+            className="h-9 w-[155px] font-semibold bg-white"
           />
+          <Button
+            variant={useManualSummary ? "default" : "outline"}
+            size="sm"
+            className="h-9 text-xs font-semibold"
+            onClick={() => setUseManualSummary((v) => !v)}
+          >
+            {useManualSummary ? "Summary: Manual Override" : "Summary: Auto (Editable)"}
+          </Button>
         </div>
 
-        <div className="flex gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" className="h-9 font-semibold" onClick={exportCsv}>
+            <Download className="w-4 h-4 mr-1.5" /> CSV
+          </Button>
+          <Button variant="outline" size="sm" className="h-9 font-semibold" onClick={() => window.print()}>
+            <Printer className="w-4 h-4 mr-1.5" /> Print
+          </Button>
           <Button
             variant="outline"
             size="sm"
-            className="h-9 font-bold flex-1 sm:flex-none"
+            className="h-9 font-bold"
             onClick={fetchCashbookData}
             disabled={isLoading}
           >
-            <RefreshCw className={`w-4 h-4 mr-2 ${isLoading ? "animate-spin" : ""}`} /> Sync ERP
+            <RefreshCw className={`w-4 h-4 mr-1.5 ${isLoading ? "animate-spin" : ""}`} /> Sync ERP
           </Button>
           <Button
             size="sm"
-            className="h-9 font-bold bg-slate-900 text-white hover:bg-slate-800 flex-1 sm:flex-none"
+            className="h-9 font-bold bg-slate-900 text-white hover:bg-slate-800"
             onClick={handleSave}
             disabled={isSaving}
           >
-            {isSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />} Save Sheet
+            {isSaving ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Save className="w-4 h-4 mr-1.5" />}
+            Save Sheet
           </Button>
         </div>
       </div>
 
-      {/* SPREADSHEET CONTAINER */}
-      <div className="bg-white border-2 border-black overflow-x-auto text-[11px] sm:text-xs select-none shadow-sm">
-        {/* SPREADSHEET TITLE ROW */}
+      {/* SPREADSHEET */}
+      <div className="bg-white border-2 border-black overflow-x-auto print:overflow-visible text-[11px] sm:text-xs print:text-[9px] shadow-sm print:shadow-none">
         <div className="flex justify-center items-center font-bold p-1.5 border-b-2 border-black bg-[#fff2cc]">
           {format(new Date(date), "dd/MM/yyyy")}
         </div>
 
-        {/* TOP SECTION: IN/OUT, EXPENSE, DENOMINATIONS */}
-        <div className="flex flex-col lg:flex-row border-b-2 border-black items-stretch min-w-[800px]">
-          {/* LEFT: YESTERDAY CASH + IN/OUT + EXPENSES */}
+        {/* TOP SECTION */}
+        <div className="flex flex-col lg:flex-row print:flex-row border-b-2 border-black items-stretch min-w-[860px] print:min-w-0">
           <div className="flex-1 flex flex-col border-r-2 border-black">
-            {/* Yesterday Cash Row */}
+            {/* Opening / Yesterday Cash */}
             <div className="flex border-b-2 border-black bg-white">
-              <div className="w-[140px] font-bold p-1 border-r-2 border-black pl-2 flex items-center">YESTERDAY CASH</div>
-              <div className="w-[120px] p-0 border-r-2 border-black">
+              <div className="w-[155px] print:w-[130px] font-bold p-1 border-r-2 border-black pl-2 flex items-center">
+                YESTERDAY CASH
+              </div>
+              <div className="w-[130px] print:w-[100px] border-r-2 border-black">
                 <SheetInput
                   type="number"
                   align="right"
                   value={yesterdayCash}
                   onChange={(e) => setYesterdayCash(e.target.value)}
-                  className="bg-transparent font-bold text-blue-800"
-                  placeholder="Manual Entry..."
+                  className="font-bold text-blue-800"
+                  placeholder="Opening..."
                 />
               </div>
-              <div className="flex-1"></div>
+              <div className="flex-1 px-2 flex items-center text-[10px] print:text-[9px] text-slate-500">
+                Cash In Total:{" "}
+                <span className="font-mono font-bold text-slate-800 ml-1">{totalCashIn.toLocaleString()}</span>
+              </div>
             </div>
 
             <div className="flex flex-1">
@@ -719,129 +957,174 @@ export default function DailyCashbook() {
               <div className="flex-1 border-r-2 border-black flex flex-col">
                 <div className="text-center font-bold border-b border-black bg-[#fff2cc] p-1">CASH IN AND OUT</div>
 
-                {/* Auto-Calculated Cash Receipts Row */}
                 <div className="flex border-b border-black bg-emerald-50">
-                  <div className="w-8 border-r border-black flex items-center justify-center font-bold text-emerald-800">+</div>
+                  <div className="w-8 print:w-5 border-r border-black flex items-center justify-center font-bold text-emerald-800">+</div>
                   <div className="flex-1 border-r border-black font-semibold text-emerald-800 py-1 px-1">
-                    AUTO: TODAY'S CASH RECEIPTS
+                    OPENING + AUTO CASH RECEIPTS
                   </div>
-                  <div className="w-24 text-right font-mono font-bold text-emerald-800 py-1 pr-1">
-                    {totalAutoCash.toLocaleString()}
+                  <div className="w-24 print:w-16 text-right font-mono font-bold text-emerald-800 py-1 pr-1">
+                    {(numOpeningCash + totalAutoCash).toLocaleString()}
                   </div>
                 </div>
 
                 <div className="flex flex-1 flex-col">
-                  {/* Dynamic Auto Cash Transactions (Sales) */}
-                  {autoCashTxs.map((tx, i) => (
-                    <div key={`auto-sale-${i}`} className="flex border-b border-slate-300 bg-white min-h-[24px]">
-                      <div className="w-8 border-r border-slate-300 flex items-center justify-center text-blue-600 font-bold"></div>
-                      <div className="flex-1 border-r border-slate-300">
-                        <SheetInput
-                          readOnly
-                          value={tx.bno ? `Ref No: ${tx.bno}` : "Cash Receipt"}
-                          className="text-blue-700 font-medium"
-                        />
+                  {numOpeningCash > 0 && (
+                    <div className="flex border-b border-slate-300 bg-slate-50/70 min-h-[24px] print:min-h-[18px]">
+                      <div className="w-8 print:w-5 border-r border-slate-300 flex items-center justify-center font-bold text-slate-600">+</div>
+                      <div className="flex-1 border-r border-slate-300 px-1 flex items-center font-medium text-slate-700">
+                        OPENING
                       </div>
-                      <div className="w-24">
-                        <SheetInput readOnly type="number" align="right" value={tx.collectedCash} className="text-blue-700 font-medium" />
+                      <div className="w-24 print:w-16 px-1 flex items-center justify-end font-mono text-slate-800">
+                        {numOpeningCash.toLocaleString()}
+                      </div>
+                    </div>
+                  )}
+
+                  {autoCashRows.map((r) => (
+                    <div key={r.key} className="flex border-b border-slate-300 bg-white min-h-[24px] print:min-h-[18px]">
+                      <div className="w-8 print:w-5 border-r border-slate-300 flex items-center justify-center text-emerald-700 font-bold">+</div>
+                      <div className="flex-1 border-r border-slate-300 px-1 flex items-center text-blue-700 font-medium">
+                        {r.clt === "ORD" ? `${r.bno}(O)` : `B.NO.${r.bno}`}
+                      </div>
+                      <div className="w-24 print:w-16 px-1 flex items-center justify-end font-mono text-blue-700">
+                        {r.cashAmt.toLocaleString()}
                       </div>
                     </div>
                   ))}
 
-                  {/* Dynamic Auto Cash Transactions (Custom Orders) */}
-                  {ordCashTxs.map((tx, i) => (
-                    <div key={`auto-ord-${i}`} className="flex border-b border-slate-300 bg-white min-h-[24px]">
-                      <div className="w-8 border-r border-slate-300 flex items-center justify-center text-blue-600 font-bold"></div>
-                      <div className="flex-1 border-r border-slate-300">
-                        <SheetInput
-                          readOnly
-                          value={tx.bno ? `Ref No: ${tx.bno}` : "Order Cash"}
-                          className="text-blue-700 font-medium"
-                        />
-                      </div>
-                      <div className="w-24">
-                        <SheetInput readOnly type="number" align="right" value={tx.amount} className="text-blue-700 font-medium" />
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Manual Cash In/Out Rows */}
-                  {cashInOut.map((row, i) => (
-                    <div key={`manual-${i}`} className="flex border-b border-slate-300 bg-white flex-1 min-h-[24px]">
-                      <div className="w-8 border-r border-slate-300 flex items-center justify-center text-orange-500 font-bold">
-                        {row.particulars || row.amount ? "−" : ""}
-                      </div>
+                  {cashFlows.map((row, i) => (
+                    <div
+                      key={row.id}
+                      className={`flex border-b border-slate-300 bg-white min-h-[24px] print:min-h-[18px] ${
+                        !row.particulars && !row.amount ? "print:hidden" : ""
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCashFlows((prev) => {
+                            const next = [...prev];
+                            next[i] = { ...next[i], sign: next[i].sign === 1 ? -1 : 1 };
+                            return next;
+                          })
+                        }
+                        title="Toggle + / −"
+                        className={`w-8 print:w-5 border-r border-slate-300 flex items-center justify-center font-bold cursor-pointer ${
+                          row.sign === 1 ? "text-emerald-700" : "text-orange-600"
+                        }`}
+                      >
+                        {row.sign === 1 ? "+" : "−"}
+                      </button>
                       <div className="flex-1 border-r border-slate-300">
                         <SheetInput
                           value={row.particulars}
-                          onChange={(e) => handleUpdateArray(setCashInOut, cashInOut, i, "particulars", e.target.value)}
+                          placeholder="Cash In / Out note..."
+                          onChange={(e) =>
+                            setCashFlows((prev) => {
+                              const next = [...prev];
+                              next[i] = { ...next[i], particulars: e.target.value };
+                              return next;
+                            })
+                          }
                         />
                       </div>
-                      <div className="w-24">
+                      <div className="w-24 print:w-16">
                         <SheetInput
                           type="number"
                           align="right"
                           value={row.amount}
-                          onChange={(e) => handleUpdateArray(setCashInOut, cashInOut, i, "amount", e.target.value)}
+                          onChange={(e) =>
+                            setCashFlows((prev) => {
+                              const next = [...prev];
+                              next[i] = { ...next[i], amount: e.target.value };
+                              return next;
+                            })
+                          }
                         />
                       </div>
                     </div>
                   ))}
 
                   <button
-                    onClick={addCashInOutRow}
-                    className="flex w-full justify-center items-center py-1 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b border-slate-300 transition-colors cursor-pointer"
+                    type="button"
+                    onClick={() => setCashFlows((prev) => [...prev, makeBlankCashFlow(-1)])}
+                    className="flex w-full justify-center items-center py-1 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b border-slate-300 cursor-pointer print:hidden"
                   >
                     <Plus className="w-3 h-3 mr-1" /> Add Row
                   </button>
                 </div>
 
                 <div className="flex border-t-2 border-black font-bold">
-                  <div className="w-8 bg-[#ffff00] border-r border-black flex items-center justify-center">-</div>
-                  <div className="flex-1 p-1 text-center border-r border-black bg-[#ffff00]">TOTAL BALANCE</div>
-                  <div className="w-24 p-1 text-right font-mono bg-[#ffff00]">{closingBalance.toLocaleString()}</div>
+                  <div className="w-8 print:w-5 bg-[#ffff00] border-r border-black flex items-center justify-center">=</div>
+                  <div className="flex-1 p-1 text-center border-r border-black bg-[#ffff00]">BALANCE (IN − EXP)</div>
+                  <div className="w-24 print:w-16 p-1 text-right font-mono bg-[#ffff00]">
+                    {expectedDrawerCash.toLocaleString()}
+                  </div>
                 </div>
                 <div className="flex border-t border-black font-bold">
-                  <div className="w-8 bg-[#ffcccc] border-r border-black flex items-center justify-center">-</div>
-                  <div className="flex-1 p-1 text-center border-r border-black bg-[#ffcccc]">DIFF (Denom - Balance)</div>
-                  <div className={`w-24 p-1 text-right font-mono ${diff !== 0 ? "text-red-600 bg-[#ffcccc]" : "bg-[#ffcccc]"}`}>
+                  <div className="w-8 print:w-5 bg-[#ffcccc] border-r border-black flex items-center justify-center">Δ</div>
+                  <div className="flex-1 p-1 text-center border-r border-black bg-[#ffcccc]">DIFF (Denom − Balance)</div>
+                  <div
+                    className={`w-24 print:w-16 p-1 text-right font-mono ${
+                      diff === 0 ? "bg-emerald-100 text-emerald-800" : "bg-[#ffcccc] text-red-600"
+                    }`}
+                  >
                     {diff.toLocaleString()}
                   </div>
                 </div>
               </div>
 
-              {/* EXPENSE */}
+              {/* EXPENSES */}
               <div className="flex-[1.5] flex flex-col">
-                <div className="text-center font-bold border-b border-black bg-[#fff2cc] p-1">EXPENSE</div>
+                <div className="text-center font-bold border-b border-black bg-[#fff2cc] p-1">EXPENSES</div>
                 <div className="flex flex-1 flex-col">
                   {expenses.map((row, i) => (
-                    <div key={i} className="flex border-b border-slate-300 bg-white flex-1 min-h-[24px]">
+                    <div
+                      key={i}
+                      className={`flex border-b border-slate-300 bg-white min-h-[24px] print:min-h-[18px] ${
+                        !row.particulars && !row.amount ? "print:hidden" : ""
+                      }`}
+                    >
                       <div className="flex-1 border-r border-slate-300">
                         <SheetInput
                           value={row.particulars}
-                          onChange={(e) => handleUpdateArray(setExpenses, expenses, i, "particulars", e.target.value)}
+                          placeholder="e.g. GIVEN TO PARESH SIR"
+                          onChange={(e) =>
+                            setExpenses((prev) => {
+                              const next = [...prev];
+                              next[i] = { ...next[i], particulars: e.target.value };
+                              return next;
+                            })
+                          }
                         />
                       </div>
-                      <div className="w-24 border-r border-black">
+                      <div className="w-24 print:w-16 border-r border-black">
                         <SheetInput
                           type="number"
                           align="right"
                           value={row.amount}
-                          onChange={(e) => handleUpdateArray(setExpenses, expenses, i, "amount", e.target.value)}
+                          onChange={(e) =>
+                            setExpenses((prev) => {
+                              const next = [...prev];
+                              next[i] = { ...next[i], amount: e.target.value };
+                              return next;
+                            })
+                          }
                         />
                       </div>
                     </div>
                   ))}
                   <button
-                    onClick={addExpenseRow}
-                    className="flex w-full justify-center items-center py-1 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b border-slate-300 transition-colors cursor-pointer border-r border-black"
+                    type="button"
+                    onClick={() => setExpenses((prev) => [...prev, makeBlankExpense()])}
+                    className="flex w-full justify-center items-center py-1 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b border-slate-300 cursor-pointer border-r border-black print:hidden"
                   >
                     <Plus className="w-3 h-3 mr-1" /> Add Row
                   </button>
                 </div>
                 <div className="flex border-t-2 border-black font-bold mt-auto">
                   <div className="flex-1 p-1 text-center border-r border-black bg-[#ffff00]">TOTAL EXPENSES</div>
-                  <div className="w-24 p-1 text-right font-mono bg-[#ffff00] border-r border-black text-red-600">
+                  <div className="w-24 print:w-16 p-1 text-right font-mono bg-[#ffff00] border-r border-black text-red-600">
                     {totalExpense.toLocaleString()}
                   </div>
                 </div>
@@ -849,8 +1132,8 @@ export default function DailyCashbook() {
             </div>
           </div>
 
-          {/* RIGHT: DENOMINATIONS */}
-          <div className="w-full lg:w-[320px] flex flex-col bg-white">
+          {/* DENOMINATIONS */}
+          <div className="w-full lg:w-[320px] print:w-[220px] shrink-0 flex flex-col bg-white">
             <div className="flex font-bold border-b border-black bg-[#fff2cc]">
               <div className="flex-1 p-1 text-center border-r border-black">NOTES</div>
               <div className="flex-1 p-1 text-center border-r border-black">PIECES</div>
@@ -863,7 +1146,7 @@ export default function DailyCashbook() {
                 const pcs = Number(denominations[note]) || 0;
                 const val = Number(note) * pcs;
                 return (
-                  <div key={note} className="flex border-b border-slate-300 min-h-[24px]">
+                  <div key={note} className="flex border-b border-slate-300 min-h-[24px] print:min-h-[18px]">
                     <div className="flex-1 p-1 text-center font-bold border-r border-black bg-[#fff2cc]">{note}</div>
                     <div className="flex-1 border-r border-black bg-white">
                       <SheetInput
@@ -886,33 +1169,41 @@ export default function DailyCashbook() {
           </div>
         </div>
 
-        {/* BOTTOM SECTION: TRANSACTIONS & SUMMARY */}
-        <div className="flex flex-col lg:flex-row items-stretch min-w-[800px]">
-          {/* TRANSACTIONS TABLE */}
+        {/* BOTTOM SECTION: EDITABLE LEDGER + SUMMARY */}
+        <div className="flex flex-col lg:flex-row print:flex-row items-stretch min-w-[860px] print:min-w-0 print:break-inside-avoid">
           <div className="flex-[3] flex flex-col border-r-2 border-black">
             <div className="flex font-bold bg-[#ffff00] border-b-2 border-black">
-              <div className="w-24 p-1 text-center border-r border-black">B.NO</div>
+              <div className="w-24 print:w-20 p-1 text-center border-r border-black">B.NO</div>
               <div className="flex-[2] p-1 text-center border-r border-black">PARTY NAME</div>
-              <div className="w-24 p-1 text-center border-r border-black">AMOUNT</div>
-              <div className="flex-[2.2] min-w-[170px] p-1 text-center border-r border-black">PAYMENT</div>
-              <div className="w-28 p-1 text-center border-r border-black">TAG NO</div>
-              <div className="w-16 p-1 text-center">CLT</div>
+              <div className="w-24 print:w-16 p-1 text-center border-r border-black">AMOUNT</div>
+              <div className="flex-[2.2] min-w-[175px] print:min-w-[130px] p-1 text-center border-r border-black">PAYMENT</div>
+              <div className="w-28 print:w-20 p-1 text-center border-r border-black">TAG NO</div>
+              <div className="w-16 print:w-12 p-1 text-center border-r border-black print:border-r-0">CLT</div>
+              <div className="w-12 p-1 text-center print:hidden">ACT</div>
             </div>
 
             {transactions.map((row, i) => (
               <div
-                key={i}
-                className={`flex border-b border-slate-300 min-h-[24px] ${
-                  row.isAdvanceOnly ? "bg-amber-50/70 italic" : "bg-[#fff2cc]/20"
-                }`}
+                key={row.key}
+                className={`flex border-b border-slate-300 min-h-[24px] print:min-h-[18px] ${
+                  row.isAdvanceOnly
+                    ? "bg-amber-50/80 italic"
+                    : row.edited
+                      ? "bg-sky-50/60"
+                      : "bg-[#fff2cc]/20"
+                } ${!row.bno && !row.party && !row.amount ? "print:hidden" : ""}`}
               >
-                <div className="w-24 border-r border-black pl-1">
-                  <SheetInput readOnly value={row.bno} className="font-bold text-blue-900" />
-                </div>
-                <div className="flex-[2] border-r border-black px-1 py-0.5 flex flex-col justify-center">
+                <div className="w-24 print:w-20 border-r border-black">
                   <SheetInput
-                    value={row.party || ""}
-                    onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "party", e.target.value)}
+                    value={row.bno}
+                    onChange={(e) => updateTxField(i, "bno", e.target.value)}
+                    className="font-bold text-blue-900"
+                  />
+                </div>
+                <div className="flex-[2] border-r border-black px-0.5 flex flex-col justify-center">
+                  <SheetInput
+                    value={row.party}
+                    onChange={(e) => updateTxField(i, "party", e.target.value)}
                     className="font-bold text-blue-900 leading-tight"
                   />
                   {row.partySub && (
@@ -921,89 +1212,132 @@ export default function DailyCashbook() {
                     </span>
                   )}
                 </div>
-                <div className="w-24 border-r border-black pr-1">
+                <div className="w-24 print:w-16 border-r border-black">
                   <SheetInput
-                    readOnly
                     type="number"
                     align="right"
-                    value={row.amount === 0 ? "0" : row.amount || ""}
+                    value={row.amount}
+                    onChange={(e) => updateTxField(i, "amount", e.target.value)}
                     className={`font-bold ${row.isAdvanceOnly ? "text-amber-700" : "text-blue-900"}`}
                   />
                 </div>
-                <div className="flex-[2.2] min-w-[170px] border-r border-black">
+                <div className="flex-[2.2] min-w-[175px] print:min-w-[130px] border-r border-black">
                   <SheetInput
-                    readOnly
                     align="center"
                     value={row.payment}
-                    className={`text-[10px] ${row.isAdvanceOnly ? "font-bold text-amber-700" : ""}`}
+                    onChange={(e) => updateTxField(i, "payment", e.target.value)}
+                    className={`text-[10px] print:text-[8.5px] ${row.isAdvanceOnly ? "font-bold text-amber-700" : ""}`}
                   />
                 </div>
-                <div className="w-28 border-r border-black">
+                <div className="w-28 print:w-20 border-r border-black">
                   <SheetInput
                     align="center"
                     value={row.tag}
-                    onChange={(e) => handleUpdateArray(setTransactions, transactions, i, "tag", e.target.value)}
-                    className="text-[10px] font-mono"
+                    onChange={(e) => updateTxField(i, "tag", e.target.value)}
+                    className="text-[10px] print:text-[8.5px] font-mono"
                   />
                 </div>
-                <div className="w-16">
-                  <SheetInput readOnly align="center" value={row.clt} />
+                <div className="w-16 print:w-12 border-r border-black print:border-r-0">
+                  <SheetInput
+                    align="center"
+                    value={row.clt}
+                    onChange={(e) => updateTxField(i, "clt", e.target.value)}
+                  />
+                </div>
+                <div className="w-12 flex items-center justify-center gap-1 print:hidden">
+                  {row.isManualRow ? (
+                    <button
+                      type="button"
+                      onClick={() => deleteManualTxRow(i)}
+                      title="Remove row"
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  ) : row.edited && row.original ? (
+                    <button
+                      type="button"
+                      onClick={() => resetTxRow(i)}
+                      title="Reset to ERP"
+                      className="text-blue-600 hover:text-blue-800 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                  ) : null}
                 </div>
               </div>
             ))}
 
             <button
-              onClick={addTransactionRow}
-              className="flex w-full justify-center items-center py-1.5 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b-2 border-black transition-colors cursor-pointer"
+              type="button"
+              onClick={() => setTransactions((prev) => [...prev, makeBlankTx()])}
+              className="flex w-full justify-center items-center py-1.5 text-[10px] text-slate-500 hover:text-blue-700 hover:bg-slate-50 border-b-2 border-black cursor-pointer print:hidden"
             >
-              <Plus className="w-3 h-3 mr-1" /> Add Row
+              <Plus className="w-3 h-3 mr-1" /> Add Manual Row
             </button>
 
-            <div className="flex font-bold h-8 mt-auto">
-              <div className="w-24 border-r border-black bg-[#fff2cc]"></div>
+            <div className="flex font-bold h-8 print:h-6 mt-auto">
+              <div className="w-24 print:w-20 border-r border-black bg-[#fff2cc]"></div>
               <div className="flex-[2] border-r border-black bg-[#fff2cc]"></div>
-              <div className="w-24 p-1 text-right border-r border-black bg-[#ffff00] font-mono">
+              <div className="w-24 print:w-16 p-1 text-right border-r border-black bg-[#ffff00] font-mono">
                 {totalTransactions.toLocaleString()}
               </div>
-              <div className="flex-[2.2] min-w-[170px] border-r border-black bg-[#fff2cc]"></div>
-              <div className="w-28 border-r border-black bg-[#fff2cc]"></div>
-              <div className="w-16 bg-[#fff2cc]"></div>
+              <div className="flex-[2.2] min-w-[175px] print:min-w-[130px] border-r border-black bg-[#fff2cc]"></div>
+              <div className="w-28 print:w-20 border-r border-black bg-[#fff2cc]"></div>
+              <div className="w-16 print:w-12 border-r border-black print:border-r-0 bg-[#fff2cc]"></div>
+              <div className="w-12 bg-[#fff2cc] print:hidden"></div>
             </div>
           </div>
 
-          {/* RIGHT BOTTOM SUMMARY */}
-          <div className="w-[320px] flex flex-col justify-end">
+          {/* RIGHT SUMMARY */}
+          <div className="w-[320px] print:w-[220px] shrink-0 flex flex-col justify-end">
             <div className="w-full flex">
-              <div className="flex-1 border-r border-black"></div>
-              <div className="w-[180px] border-2 border-black border-r-0 border-b-0 bg-[#fff2cc]/50">
-                {["UPI", "CASH", "CARD"].map((type) => (
-                  <div key={type} className="flex border-b border-black min-h-[24px]">
+              <div className="flex-1 border-r border-black print:hidden"></div>
+              <div className="w-[195px] print:w-full border-2 border-black border-r-0 border-b-0 bg-[#fff2cc]/50">
+                {(["GPAY", "CASH", "CARD"] as SummaryKey[]).map((type) => (
+                  <div key={type} className="flex border-b border-black min-h-[24px] print:min-h-[18px]">
                     <div className="flex-1 p-1 border-r border-black font-bold text-center">{type}</div>
-                    <div className="w-24 p-1 text-right font-mono font-bold bg-white flex items-center justify-end pr-1">
-                      {(summary[type] || 0).toLocaleString()}
+                    <div className="w-24 print:w-20 bg-white">
+                      <SheetInput
+                        type="number"
+                        align="right"
+                        readOnly={!useManualSummary}
+                        value={useManualSummary ? (summaryOverrides[type] ?? effectiveSummary[type]) : effectiveSummary[type]}
+                        onChange={(e) => setSummaryOverrides((prev) => ({ ...prev, [type]: e.target.value }))}
+                        className="font-mono font-bold"
+                      />
                     </div>
                   </div>
                 ))}
 
-                <div className="flex border-b-2 border-black font-bold min-h-[24px]">
-                  <div className="flex-1 p-1 border-r border-black text-center bg-[#ffff00]">TOTAL SALE</div>
-                  <div className="w-24 p-1 text-right font-mono bg-[#ffff00] flex items-center justify-end pr-1">
-                    {totalSale.toLocaleString()}
+                <div className="flex border-b-2 border-black font-bold min-h-[24px] print:min-h-[18px]">
+                  <div className="flex-1 p-1 border-r border-black text-center bg-[#ffff00]">TOTAL</div>
+                  <div className="w-24 print:w-20 p-1 text-right font-mono bg-[#ffff00]">
+                    {totalTender.toLocaleString()}
                   </div>
                 </div>
 
-                {["ADV", "EXCH", "HP"].map((type) => (
-                  <div key={type} className="flex border-b border-black min-h-[24px]">
-                    <div className="flex-1 p-1 border-r border-black font-medium text-center">{type}</div>
-                    <div className="w-24 p-1 text-right font-mono bg-white flex items-center justify-end pr-1">
-                      {(summary[type] || 0).toLocaleString()}
+                {(["ADV", "HP", "GOLD", "OLD_PRD"] as SummaryKey[]).map((type) => (
+                  <div key={type} className="flex border-b border-black min-h-[24px] print:min-h-[18px]">
+                    <div className="flex-1 p-1 border-r border-black font-medium text-center">
+                      {type === "OLD_PRD" ? "OLD PRD" : type}
+                    </div>
+                    <div className="w-24 print:w-20 bg-white">
+                      <SheetInput
+                        type="number"
+                        align="right"
+                        readOnly={!useManualSummary}
+                        value={useManualSummary ? (summaryOverrides[type] ?? effectiveSummary[type]) : effectiveSummary[type]}
+                        onChange={(e) => setSummaryOverrides((prev) => ({ ...prev, [type]: e.target.value }))}
+                        className="font-mono"
+                      />
                     </div>
                   </div>
                 ))}
 
-                <div className="flex border-b-2 border-black font-bold min-h-[24px]">
-                  <div className="flex-1 p-1 border-r border-black text-center bg-[#ffff00]">FINAL TOTAL</div>
-                  <div className="w-24 p-1 text-right font-mono text-blue-900 bg-[#ffff00] flex items-center justify-end pr-1">
+                <div className="flex border-b-2 border-black font-bold min-h-[24px] print:min-h-[18px]">
+                  <div className="flex-1 p-1 border-r border-black text-center bg-[#ffff00]">TOTAL</div>
+                  <div className="w-24 print:w-20 p-1 text-right font-mono text-blue-900 bg-[#ffff00]">
                     {overallFinalTotal.toLocaleString()}
                   </div>
                 </div>
