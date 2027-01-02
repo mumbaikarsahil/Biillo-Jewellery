@@ -546,6 +546,8 @@ export default function ReceiveStockPage() {
                         {item.barcode}
                         {item._type === 'gifting' && <Badge variant="outline" className="text-[8px] h-4 bg-rose-50 text-rose-600 border-rose-200 shadow-none"><Gift className="w-2.5 h-2.5 mr-1"/> GIFTING</Badge>}
                         {item._type === 'packaging' && <Badge variant="outline" className="text-[8px] h-4 bg-cyan-50 text-cyan-600 border-cyan-200 shadow-none"><Box className="w-2.5 h-2.5 mr-1"/> PACKAGING</Badge>}
+                        {item._type === 'buyback' && <Badge variant="outline" className="text-[8px] h-4 bg-amber-50 text-amber-700 border-amber-200 shadow-none">BUYBACK</Badge>}
+                        {item._type === 'exchange' && <Badge variant="outline" className="text-[8px] h-4 bg-purple-50 text-purple-700 border-purple-200 shadow-none">EXCHANGE</Badge>}
                       </p>
                       <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{item.category}</p>
                     </div>
